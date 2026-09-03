@@ -63,6 +63,8 @@ class NoSandbox(BaseSandbox):
         result = subprocess.run(
             cmd,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             shell=True,
             capture_output=True,
             timeout=self.timeout,

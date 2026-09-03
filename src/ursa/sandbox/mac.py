@@ -105,6 +105,8 @@ class MacSandbox(BaseSandbox):
         result = subprocess.run(
             [self.sbx_path, *self.args, "--", self.shell, "-c", cmd],
             text=True,
+            encoding="utf-8",
+            errors="replace",
             shell=False,
             capture_output=True,
             timeout=self.timeout,
