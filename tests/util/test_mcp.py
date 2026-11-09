@@ -13,12 +13,13 @@ from mcp.client.session_group import (
 )
 
 from ursa.util import mcp as mcp_mod
-from ursa.util.secrets import SecretTemplate
+from ursa.util.secrets import SecretReference
 
 DUMMY_SERVER = Path(__file__).parents[1] / "tools" / "dummy_mcp_server.py"
 
 
-def test_start_mcp_client_adds_httpx_factory_for_sse(monkeypatch):
+@pytest.fixture
+def captured_connections(monkeypatch):
     captured = {}
 
     class DummyClient:
@@ -26,49 +27,36 @@ def test_start_mcp_client_adds_httpx_factory_for_sse(monkeypatch):
             captured["connections"] = connections
 
     monkeypatch.setattr(mcp_mod, "UrsaMCPClient", DummyClient)
-
-    mcp_mod.start_mcp_client({
-        "demo": SseServerParameters(url="https://example.com/sse")
-    })
-
-    conn = captured["connections"]["demo"]
-    assert conn["transport"] == "sse"
-    assert conn["httpx_client_factory"] is mcp_mod.build_mcp_httpx_async_client
+    return captured
 
 
-def test_start_mcp_client_adds_httpx_factory_for_streamable_http(monkeypatch):
-    captured = {}
-
-    class DummyClient:
-        def __init__(self, connections):
-            captured["connections"] = connections
-
-    monkeypatch.setattr(mcp_mod, "UrsaMCPClient", DummyClient)
-
-    mcp_mod.start_mcp_client({
-        "demo": StreamableHttpParameters(url="https://example.com/mcp")
-    })
-
-    conn = captured["connections"]["demo"]
-    assert conn["transport"] == "streamable_http"
-    assert conn["httpx_client_factory"] is mcp_mod.build_mcp_httpx_async_client
-
-
-def test_mcp_header_resolves_keyring_secret_template(monkeypatch):
-    captured = {}
-
-    class DummyClient:
-        def __init__(self, connections):
-            captured["connections"] = connections
-
-    monkeypatch.setattr(mcp_mod, "UrsaMCPClient", DummyClient)
-    monkeypatch.setattr(
-        "ursa.util.secrets.get_keyring",
-        lambda: SimpleNamespace(
-            get_password=lambda service, username: (
-                "token" if (service, username) == ("ursa", "demo") else None
-            )
+@pytest.mark.parametrize(
+    "parameters, transport",
+    [
+        (SseServerParameters(url="https://example.com/sse"), "sse"),
+        (
+            StreamableHttpParameters(url="https://example.com/mcp"),
+            "streamable_http",
         ),
+    ],
+)
+def test_start_mcp_client_adds_httpx_factory(
+    captured_connections, parameters, transport
+):
+    mcp_mod.start_mcp_client({"demo": parameters})
+
+    conn = captured_connections["connections"]["demo"]
+    assert conn["transport"] == transport
+    assert conn["httpx_client_factory"] is mcp_mod.build_mcp_httpx_async_client
+
+
+def test_mcp_header_resolves_keyring_secret_template(
+    fake_keyring, captured_connections
+):
+    fake_keyring(
+        lambda service, username: (
+            "token" if (service, username) == ("ursa", "demo") else None
+        )
     )
 
     mcp_mod.start_mcp_client({
@@ -83,7 +71,7 @@ def test_mcp_header_resolves_keyring_secret_template(monkeypatch):
         )
     })
 
-    assert captured["connections"]["demo"]["headers"] == {
+    assert captured_connections["connections"]["demo"]["headers"] == {
         "Authorization": "Bearer token"
     }
 
@@ -100,7 +88,7 @@ def test_mcp_config_loading_types_secret_headers():
         },
     })
 
-    assert isinstance(config.headers["Authorization"], SecretTemplate)
+    assert isinstance(config.headers["Authorization"], SecretReference)
 
 
 def test_mcp_header_reports_missing_environment_secret(monkeypatch):
@@ -125,18 +113,113 @@ def test_mcp_header_rejects_invalid_secret_mapping():
         })
 
 
-async def test_stdio_server_stderr_is_discarded(capsys):
-    client = mcp_mod.start_mcp_client({
+@pytest.fixture
+async def stdio_client():
+    return mcp_mod.start_mcp_client({
         "demo": StdioServerParameters(
             command=sys.executable,
             args=[str(DUMMY_SERVER)],
         )
     })
-    tools, sources = await mcp_mod.load_mcp_tools_with_sources(client)
+
+
+async def test_stdio_server_stderr_is_discarded(capsys, stdio_client):
+    tools, sources = await mcp_mod.load_mcp_tools_with_sources(stdio_client)
 
     assert tools
     assert sources["add"] == "demo"
     assert "dummy MCP diagnostic" not in capsys.readouterr().err
+
+
+def test_cached_mcp_specs_rebuild_tools_without_tool_discovery():
+    details = [
+        {
+            "name": "lookup",
+            "description": "Look something up.",
+            "schema": {
+                "type": "object",
+                "properties": {"query": {"type": "string"}},
+                "required": ["query"],
+            },
+            "mcp_input_schema": {
+                "type": "object",
+                "properties": {"query": {"type": "string"}},
+                "required": ["query"],
+                "additionalProperties": False,
+            },
+            "mcp_server": "demo",
+            "mcp_metadata": {
+                "readOnlyHint": True,
+                "_meta": {"display_name": "Remote lookup"},
+            },
+        },
+        # Built-in tools are not MCP specs and must not be cached here.
+        {"name": "read_file", "schema": {}, "mcp_server": ""},
+    ]
+    specs = mcp_mod.mcp_tool_specs_from_details(details)
+
+    client = SimpleNamespace(
+        connections={
+            "demo": {
+                "transport": "streamable_http",
+                "url": "https://example.test/mcp",
+            }
+        }
+    )
+    tools, sources = mcp_mod.mcp_tools_from_specs(client, specs)
+
+    assert [tool.name for tool in tools] == ["lookup"]
+    assert sources == {"lookup": "demo"}
+    assert tools[0].args_schema == specs[0]["input_schema"]
+    assert tools[0].args_schema["additionalProperties"] is False
+    assert tools[0].metadata == details[0]["mcp_metadata"]
+
+
+def test_cached_mcp_specs_reject_unknown_server():
+    client = SimpleNamespace(connections={})
+    with pytest.raises(ValueError, match="unknown server"):
+        mcp_mod.mcp_tools_from_specs(
+            client,
+            [
+                {
+                    "server": "missing",
+                    "name": "lookup",
+                    "input_schema": {"type": "object"},
+                }
+            ],
+        )
+
+
+async def test_cached_mcp_tool_invokes_through_a_fresh_session(stdio_client):
+    tools, sources = mcp_mod.mcp_tools_from_specs(
+        stdio_client,
+        [
+            {
+                "server": "demo",
+                "name": "add",
+                "description": "Add two numbers",
+                "input_schema": {
+                    "type": "object",
+                    "properties": {
+                        "a": {"type": "integer"},
+                        "b": {"type": "integer"},
+                    },
+                    "required": ["a", "b"],
+                },
+            }
+        ],
+    )
+
+    result = await tools[0].ainvoke({
+        "type": "tool_call",
+        "name": "add",
+        "args": {"a": 2, "b": 3},
+        "id": "cached-add",
+    })
+
+    assert sources == {"add": "demo"}
+    assert isinstance(result, ToolMessage)
+    assert result.artifact == {"structured_content": {"result": 5}}
 
 
 def test_stdio_proxy_can_redirect_stderr_to_file(tmp_path):
@@ -185,14 +268,10 @@ def test_stdio_proxy_launches_windows_command_shim(tmp_path, extension):
     assert stderr_path.read_text().strip() == "shim diagnostic"
 
 
-async def test_upstream_adapter_puts_structured_content_in_tool_artifact():
-    client = mcp_mod.start_mcp_client({
-        "demo": StdioServerParameters(
-            command=sys.executable,
-            args=[str(DUMMY_SERVER)],
-        )
-    })
-    tools = await client.get_tools(server_name="demo")
+async def test_upstream_adapter_puts_structured_content_in_tool_artifact(
+    stdio_client,
+):
+    tools = await stdio_client.get_tools(server_name="demo")
     add = next(tool for tool in tools if tool.name == "add")
     result = await add.ainvoke({
         "type": "tool_call",
