@@ -84,6 +84,7 @@ async def test_identical_concurrent_commands_are_correlated_by_run_id(
                 "tool": "run_command",
                 "stage": "safety_check",
                 "query": "echo same",
+                "tool_call_id": "two",
                 "safe": True,
             },
             run_id="child-event-run",
@@ -154,6 +155,7 @@ async def test_run_command_card_tracks_safety_and_collapses_on_result(tmp_path):
                 "stage": "safety_check",
                 "message": "Command passed safety check",
                 "query": command,
+                "tool_call_id": "command-1",
                 "safe": True,
             },
         )
@@ -171,6 +173,7 @@ async def test_run_command_card_tracks_safety_and_collapses_on_result(tmp_path):
                 "stage": "safety_check",
                 "message": "Command passed safety check",
                 "query": "echo second",
+                "tool_call_id": "command-2",
                 "safe": True,
             },
         )
@@ -246,6 +249,7 @@ async def test_single_command_output_preserves_top_and_bottom_until_expanded(
                 "tool": "run_command",
                 "stage": "safety_check",
                 "query": "generate output",
+                "tool_call_id": "long-output",
                 "safe": True,
             },
         )
@@ -290,6 +294,7 @@ async def test_collapsed_commands_retain_execution_outcomes(tmp_path):
                     "tool": "run_command",
                     "stage": "safety_check",
                     "query": query,
+                    "tool_call_id": run_id,
                     "safe": safe,
                     "reason": "Rejected" if not safe else "Allowed",
                 },
@@ -302,6 +307,7 @@ async def test_collapsed_commands_retain_execution_outcomes(tmp_path):
                         "stage": "execute",
                         "phase": "end",
                         "query": query,
+                        "tool_call_id": run_id,
                         "returncode": returncode,
                     },
                 )
@@ -357,8 +363,8 @@ async def test_identical_commands_are_correlated_by_tool_call_id(tmp_path):
                 "tool": "run_command",
                 "stage": "safety_check",
                 "query": "echo same",
-                "safe": True,
                 "tool_call_id": "two",
+                "safe": True,
             },
             run_id="child-event-run",
         )

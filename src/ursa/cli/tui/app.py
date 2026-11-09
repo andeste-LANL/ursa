@@ -23,8 +23,6 @@ from typing import Any, ClassVar
 
 import yaml
 from pydantic import BaseModel, SecretStr
-from rich.console import Console
-from rich.markdown import Markdown as RichMarkdown
 from rich.text import Text
 from textual import on
 from textual.app import App, ComposeResult
@@ -34,8 +32,8 @@ from textual.logging import TextualHandler
 from textual.widget import Widget
 from textual.widgets import Static, TextArea
 
-from ursa.cli.callbacks import AgentLogEventHandler
-from ursa.cli.config import config_file_value
+from ursa.cli.config import config_file_value, mcp_server_values
+from ursa.cli.one_shot import run_once as prompt_agent_once  # noqa: F401
 from ursa.cli.tui.agent_info import load_agent_details
 from ursa.cli.tui.event_cards import AgentToolCard, CoordinationCard
 from ursa.cli.tui.event_handler import TextualEventHandler
@@ -68,11 +66,11 @@ from ursa.runtime import AgentRuntime
 from ursa.security import group_agents_dir
 from ursa.tools.terminal import term_manager
 from ursa.util import crossplatform
-from ursa.util import mcp as ursa_mcp
 from ursa.util.model_context import (
     model_context_window,
     summarization_threshold,
 )
+from ursa.util.secrets import unlock_keychain
 from ursa.util.tqdm_lock import install_thread_only_tqdm_lock
 
 
@@ -921,8 +919,10 @@ class UrsaTextualApp(App[None]):
 
         callback = focus_prompt
         if command == "agents":
-            details = load_agent_details(self.runtime)
-            screen = AgentsScreen(details, self.runtime)
+            self.run_worker(
+                self._show_agents(), group="agent-descriptions", exclusive=True
+            )
+            return
         elif command == "coordination":
             screen = MessagesScreen(
                 self.message_store,
@@ -948,7 +948,11 @@ class UrsaTextualApp(App[None]):
             screen = HotlistScreen("Subagents", choices)
             callback = self._select_subagent
         elif command == "terms":
-            screen = TermsScreen(term_manager.terminals(), manager=term_manager)
+            from ursa.runtime.terminals import RuntimeTerminals
+
+            manager = RuntimeTerminals(self.runtime)
+            await manager.refresh()
+            screen = TermsScreen(manager.terminals(), manager=manager)
         elif command == "models":
             if self._active_agent_runs:
                 self.notify(
@@ -1042,6 +1046,24 @@ class UrsaTextualApp(App[None]):
         color = f"#{round(red * 255):02x}{round(green * 255):02x}{round(blue * 255):02x}"
         self._agent_colors[agent_path] = color
         return color
+
+    async def _show_agents(self) -> None:
+        try:
+            details = await asyncio.to_thread(load_agent_details, self.runtime)
+        except Exception as exc:
+            self.notify(
+                str(exc),
+                title="Unable to load agents",
+                severity="error",
+                markup=False,
+            )
+            return
+        if self._exit:
+            return
+        await self.push_screen(
+            AgentsScreen(details, self.runtime),
+            callback=lambda _: self.query_one(PromptArea).focus(),
+        )
 
     def _resolved_config_yaml(self) -> str:
         """Serialize the active, already-resolved runtime configuration."""
@@ -1197,14 +1219,12 @@ class UrsaTextualApp(App[None]):
             return model_table + "\n\n## MCP servers\n\nNone configured."
         server_rows = []
         for name, server in servers.items():
-            location = (
-                server.command
-                if isinstance(server, ursa_mcp.StdioServerParameters)
-                else server.url
+            server = mcp_server_values(server)
+            kind = server.get("transport") or (
+                "stdio" if "command" in server else "streamable_http"
             )
-            server_rows.append(
-                f"| `{name}` | {ursa_mcp.transport(server)} | `{location}` |"
-            )
+            location = server.get("command" if kind == "stdio" else "url", "")
+            server_rows.append(f"| `{name}` | {kind} | `{location}` |")
         return (
             model_table
             + "\n\n## MCP servers\n\n"
@@ -1415,35 +1435,8 @@ def run_textual(runtime: AgentRuntime) -> None:
     # first time a progress bar is built (e.g. RAG document ingestion).
     install_thread_only_tqdm_lock()
     try:
+        unlock_keychain(runtime.config)
         with _tui_logging():
             UrsaTextualApp(runtime).run()
     finally:
         asyncio.run(runtime.aclose())
-
-
-def prompt_agent_once(
-    runtime: AgentRuntime, prompt: str, *, stdout: Any = None
-) -> str:
-    """Run one routed prompt and render its event stream to standard output."""
-    install_thread_only_tqdm_lock()
-    output = stdout or sys.stdout
-    console = Console(file=output)
-    handler = AgentLogEventHandler(console=console, workspace=runtime.workspace)
-    agent, routed_prompt = _route_prompt(runtime, prompt)
-
-    async def invoke() -> str:
-        try:
-            return await runtime.run_agent(
-                agent, routed_prompt, callbacks=[handler]
-            )
-        finally:
-            await runtime.aclose()
-
-    response = asyncio.run(invoke())
-    if handler.emitted_any:
-        console.print()
-    if console.is_terminal:
-        console.print(RichMarkdown(response))
-    else:
-        print(response, file=output)  # noqa: T201
-    return response

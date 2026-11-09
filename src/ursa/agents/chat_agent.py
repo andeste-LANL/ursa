@@ -21,11 +21,6 @@ from ursa.tools import (
 )
 from ursa.tools.agent_tools import build_agent_tools
 from ursa.tools.read_image_tool import read_image_tool
-from ursa.tools.search_tools import (
-    run_arxiv_search,
-    run_osti_search,
-    run_web_search,
-)
 
 
 class ChatState(TypedDict):
@@ -104,6 +99,12 @@ class ChatAgent(AgentWithTools, BasicChatAgent):
             edit_experience,
         ]
         if use_web:
+            from ursa.tools.search_tools import (
+                run_arxiv_search,
+                run_osti_search,
+                run_web_search,
+            )
+
             default_tools.extend([
                 run_web_search,
                 run_osti_search,

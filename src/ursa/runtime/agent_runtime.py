@@ -41,7 +41,7 @@ from ursa.messaging.messages import (
 )
 from ursa.security import enforce_model_group_policy
 from ursa.util.async_utils import cancel_tasks, maybe_await
-from ursa.util.has_optional_dep_group import has_optional_dep_group
+from ursa.util.has_extra import has_extra
 from ursa.util.inference_providers import validate_model_provider
 from ursa.util.mcp import (
     mcp_tool_specs_from_details,
@@ -49,6 +49,7 @@ from ursa.util.mcp import (
     start_mcp_client,
 )
 from ursa.util.secrets import SecretReference
+from ursa.util.terminal_context import terminal_sessions
 
 from .manager import AgentContext, AgentManager, AgentSpec
 
@@ -81,7 +82,11 @@ def _resolve_host_secrets(config: UrsaConfig) -> UrsaConfig:
             model.model_copy(update={"api_key": model.api_key.resolve()}),
         )
 
+    from ursa.util.mcp import parse_server_parameters
+
     for server_name, server in tuple(resolved.mcp_servers.items()):
+        server = parse_server_parameters(server)
+        resolved.mcp_servers[server_name] = server
         headers = getattr(server, "headers", None)
         if not headers:
             continue
@@ -227,6 +232,7 @@ class _UrsaProcessAgent(_ProcessRuntimeBridge):
         self.state: Any = None
         self._inbox: asyncio.Queue[_RuntimePrompt] = asyncio.Queue()
         self._worker: asyncio.Task[None] | None = None
+        self._terminal_sessions: set[str] = set()
 
     async def ainvoke(
         self, inputs: Any, config: Mapping[str, Any] | None = None
@@ -385,6 +391,7 @@ class _UrsaProcessAgent(_ProcessRuntimeBridge):
         while True:
             item = await self._inbox.get()
             request_token = None
+            terminal_token = terminal_sessions.set(self._terminal_sessions)
             # Formatting and copying are part of this request's failure domain;
             # neither may terminate the inbox worker and strand later requests.
             committed_state = self.state
@@ -425,9 +432,28 @@ class _UrsaProcessAgent(_ProcessRuntimeBridge):
                 if not item.response.done():
                     item.response.set_exception(exc)
             finally:
+                terminal_sessions.reset(terminal_token)
                 if request_token is not None:
                     self.context._leave_request(request_token)
                 self._inbox.task_done()
+
+    async def terminal_view(self, operation: str, term_id: str | None = None):
+        """Read terminal data without touching the agent's execution state."""
+        from ursa.tools.terminal import term_manager
+
+        if operation == "list":
+            return tuple(
+                info
+                for info in term_manager.terminals()
+                if info.term_id in self._terminal_sessions
+            )
+        if term_id not in self._terminal_sessions:
+            raise KeyError(term_id)
+        if operation == "contents":
+            return await term_manager.contents(term_id)
+        if operation == "snapshot":
+            return await term_manager.render_snapshot(term_id)
+        raise ValueError(f"Unknown terminal view operation {operation!r}")
 
     async def describe_tools(self) -> list[dict[str, Any]]:
         tools = getattr(self.agent, "tools", None)
@@ -499,6 +525,17 @@ class _UrsaProcessAgent(_ProcessRuntimeBridge):
     async def aclose(self) -> None:
         if self._worker is not None:
             await cancel_tasks(self._worker)
+        if self._terminal_sessions:
+            from ursa.tools.terminal import term_manager
+
+            for term_id in tuple(self._terminal_sessions):
+                try:
+                    await term_manager.remove(term_id, terminate=True)
+                except KeyError:
+                    pass
+                except Exception:
+                    LOGGER.exception("Failed to close terminal %s", term_id)
+            self._terminal_sessions.clear()
         while not self._inbox.empty():
             item = self._inbox.get_nowait()
             if not item.response.done():
@@ -554,7 +591,7 @@ async def _ursa_agent_factory(
         )
     except StopIteration:
         raise ValueError(f"Unknown agent {agent_name!r}") from None
-    if dependency is not None and not has_optional_dep_group(dependency):
+    if dependency is not None and not has_extra(dependency):
         raise ImportError(
             f"Agent {agent_name!r} requires optional dependency "
             f"group {dependency!r}"
@@ -763,9 +800,7 @@ class AgentRuntime:
 
         self.agents: dict[str, RuntimeAgent] = {}
         for name, class_name, dependency in _AGENT_TYPES:
-            if dependency is not None and not has_optional_dep_group(
-                dependency
-            ):
+            if dependency is not None and not has_extra(dependency):
                 continue
             agent_config = dict(self.config.agent_config.get(name) or {})
             self.agents[name] = RuntimeAgent(

@@ -119,7 +119,7 @@ def test_cli_does_not_warn_when_checkpoint_migration_is_unneeded(
 def test_exec_uses_textual_one_shot_renderer(monkeypatch, prompt):
     runtime = _stub_runtime(monkeypatch).return_value
     run_once = MagicMock()
-    monkeypatch.setattr("ursa.cli.tui.app.prompt_agent_once", run_once)
+    monkeypatch.setattr("ursa.cli.one_shot.run_once", run_once)
 
     main(["exec", prompt])
 
@@ -130,7 +130,7 @@ def test_exec_uses_textual_one_shot_renderer(monkeypatch, prompt):
 def test_named_agent_reaches_textual_runtime(monkeypatch, mode):
     runtime_class, run_textual = _stub_textual(monkeypatch)
     run_once = MagicMock()
-    monkeypatch.setattr("ursa.cli.tui.app.prompt_agent_once", run_once)
+    monkeypatch.setattr("ursa.cli.one_shot.run_once", run_once)
     args = ["--name", "lab-assistant"]
     if mode == "exec":
         args.extend(["exec", "#plan inspect this"])
@@ -821,7 +821,7 @@ def test_chat_model_config_kwargs_includes_extra():
 
 def test_chat_model_config_initializes_chat_model(monkeypatch):
     initializer = MagicMock(return_value="chat-model")
-    monkeypatch.setattr("ursa.cli.config.init_chat_model", initializer)
+    monkeypatch.setattr("langchain.chat_models.init_chat_model", initializer)
     cfg = ChatModelConfig(model="openai:gpt-5", max_completion_tokens=1024)
 
     result = cfg.init_chat_model()
@@ -837,7 +837,7 @@ def test_chat_model_config_initializes_chat_model(monkeypatch):
 
 def test_emb_model_config_initializes_embedding_model(monkeypatch):
     initializer = MagicMock(return_value="embedding-model")
-    monkeypatch.setattr("ursa.cli.config.init_embeddings", initializer)
+    monkeypatch.setattr("langchain.embeddings.init_embeddings", initializer)
     cfg = EmbModelConfig(model="openai:text-embedding-3-large")
 
     result = cfg.init_embedding()
@@ -1222,11 +1222,6 @@ def test_print_config_includes_defaults_and_nulls(
         "example": {
             "transport": "stdio",
             "command": "example-server",
-            "args": [],
-            "env": None,
-            "cwd": None,
-            "encoding": "utf-8",
-            "encoding_error_handler": "strict",
         }
     }
 

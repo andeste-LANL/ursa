@@ -410,6 +410,10 @@ async def term(
         shell=shell,
         cwd=workspace,
     )
+    from ursa.util.terminal_context import terminal_sessions
+
+    if (sessions := terminal_sessions.get()) is not None:
+        sessions.add(terminal.term_id)
     try:
         if session:
             # Deliver cancellation requested during creation before disclosing

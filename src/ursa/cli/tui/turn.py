@@ -336,7 +336,10 @@ class Turn(Static):
                 if pending is not None and pending.tool == "term"
                 else self._next_summary_key("term")
             )
-            card = TermCard(key, term_id)
+            from ursa.runtime.terminals import RuntimeTerminals
+
+            manager = RuntimeTerminals(self.app.runtime)
+            card = TermCard(key, term_id, manager=manager)
             await self._replace_or_mount(key, card)
             self._terms_by_id[term_id] = card
         card.record_call(tool, payload)

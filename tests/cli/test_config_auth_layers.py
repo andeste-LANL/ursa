@@ -167,7 +167,7 @@ def test_secret_template_compatibility_name_is_deprecated():
     assert reference.template == "%s"
 
 
-def test_loaded_config_exposes_typed_secret_references():
+def test_loaded_config_preserves_secret_references():
     config = UrsaConfig.model_validate({
         "inference_providers": {"hosted": {"api_key": {"keyring": True}}},
         "mcp_servers": {
@@ -182,9 +182,9 @@ def test_loaded_config_exposes_typed_secret_references():
     assert isinstance(
         config.inference_providers["hosted"].api_key, SecretReference
     )
-    assert isinstance(
-        config.mcp_servers["tools"].headers["Authorization"], SecretReference
-    )
+    assert config.mcp_servers["tools"]["headers"]["Authorization"] == {
+        "env": "MCP_TOKEN"
+    }
 
 
 @pytest.mark.parametrize("template", ["Bearer", "%s:%s"])
@@ -260,14 +260,15 @@ def test_resolution_populates_mcp_keyring_username():
     )
 
     resolved = config.resolve()
-    header = resolved.mcp_servers["remote-tools"].headers["Authorization"]
+    header = resolved.mcp_servers["remote-tools"]["headers"]["Authorization"]
 
     assert header == SecretReference(
         keyring="remote-tools", template="Bearer %s"
     )
-    assert config.mcp_servers["remote-tools"].headers[
-        "Authorization"
-    ] == SecretReference(keyring=True, template="Bearer %s")
+    assert config.mcp_servers["remote-tools"]["headers"]["Authorization"] == {
+        "keyring": True,
+        "template": "Bearer %s",
+    }
 
 
 def test_legacy_api_key_env_is_migrated_with_warning(monkeypatch):

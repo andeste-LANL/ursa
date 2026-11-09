@@ -623,6 +623,15 @@ class AgentProcess:
                 self._message_tasks.add(task)
                 task.add_done_callback(self._message_tasks.discard)
                 continue
+            if kind == "call" and message.get("method") == "terminal_view":
+                # Terminal snapshots use their own synchronized registry and
+                # must remain readable while the model is running a tool.
+                task = asyncio.create_task(
+                    self._dispatch(message, snapshot=False)
+                )
+                self._message_tasks.add(task)
+                task.add_done_callback(self._message_tasks.discard)
+                continue
             await self._commands.put(message)
 
     async def _command_worker(self) -> None:
@@ -637,7 +646,9 @@ class AgentProcess:
             finally:
                 self._commands.task_done()
 
-    async def _dispatch(self, message: Mapping[str, Any]) -> None:
+    async def _dispatch(
+        self, message: Mapping[str, Any], *, snapshot: bool = True
+    ) -> None:
         request_id = str(message.get("request_id") or "")
         request_token = self.context._enter_request(request_id)
         try:
@@ -658,7 +669,9 @@ class AgentProcess:
                 result = await self._handle_message(message["message"])
             else:
                 raise ValueError(f"Unknown process command {kind!r}")
-            has_state, state = await self._snapshot_state()
+            has_state, state = (
+                await self._snapshot_state() if snapshot else (False, None)
+            )
             # Freeze at the operation boundary: serialization failures belong
             # to this request, not the shared pipe writer or a later operation.
             await self.outgoing.put(
@@ -1008,7 +1021,10 @@ class AgentManager:
         **kwargs: Any,
     ) -> Any:
         """Call another public method on an isolated agent."""
-        await self.start_agent(agent_id)
+        # A terminal widget must not restart an agent that the user stopped.
+        # _request rejects inspection unless the worker is already ready.
+        if method != "terminal_view":
+            await self.start_agent(agent_id)
         result = self._request(
             agent_id,
             "call",

@@ -42,7 +42,7 @@ from textual.widgets import (
 from textual.widgets._select import SelectCurrent, SelectOverlay
 from textual.widgets.option_list import Option
 
-from ursa.agents.base import URSA_VERSION
+from ursa import __version__ as URSA_VERSION
 from ursa.cli.config import (
     ChatModelConfig,
     EmbModelConfig,
@@ -1434,6 +1434,9 @@ class TermsScreen(ModalScreen[None]):
             self._refresh_timer = None
 
     async def _sync_terminals(self) -> None:
+        refresh = getattr(self.manager, "refresh", None)
+        if refresh is not None:
+            await refresh()
         manager_terminals = getattr(self.manager, "terminals", None)
         if manager_terminals is None or not self.is_mounted:
             return

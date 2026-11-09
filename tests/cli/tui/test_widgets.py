@@ -2138,6 +2138,9 @@ async def test_agents_lazily_load_each_real_process_only_once(tmp_path):
 
     async with app.run_test(size=(100, 36)) as pilot:
         await app._show_command("agents")
+        await assert_eventually(
+            pilot, lambda: isinstance(app.screen, AgentsScreen)
+        )
         assert isinstance(app.screen, AgentsScreen)
         assert await wait_for(
             pilot,
@@ -2395,6 +2398,9 @@ async def test_dismissing_agents_during_loading_cleans_up_and_reopens(
 
     async with app.run_test(size=(100, 36)) as pilot:
         await app._show_command("agents")
+        await assert_eventually(
+            pilot, lambda: isinstance(app.screen, AgentsScreen)
+        )
         loading_screen = app.screen
         await pilot.press("escape")
         await wait_for(pilot, lambda: not isinstance(app.screen, AgentsScreen))

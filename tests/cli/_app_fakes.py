@@ -48,6 +48,10 @@ class FakeHITL:
     async def aclose(self):
         self.closed = True
 
+    @property
+    def initialized_model(self):
+        return self.model
+
     async def reconfigure_models(
         self,
         chat_config,
