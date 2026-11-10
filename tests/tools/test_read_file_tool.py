@@ -3,6 +3,9 @@ from pathlib import Path
 import pytest
 from langchain.chat_models import BaseChatModel
 
+from tests.event_fixtures import (
+    fixed_monotonic_timestamp as fixed_monotonic_timestamp,
+)
 from tests.tools.utils import (
     invoke_with_event_recorder,
     invoke_with_parent_run,
@@ -10,16 +13,6 @@ from tests.tools.utils import (
 )
 from ursa.tools.read_file_tool import download_file_tool, read_file
 from ursa.util import parse
-
-FIXED_MONOTONIC_TIMESTAMP_NS = 123456789
-
-
-@pytest.fixture(autouse=True)
-def fixed_monotonic_timestamp(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(
-        "ursa.util.events.monotonic_ns",
-        lambda: FIXED_MONOTONIC_TIMESTAMP_NS,
-    )
 
 
 @pytest.mark.parametrize("absolute", [False, True])
@@ -81,7 +74,7 @@ def test_read_file_rejects_paths_outside_workspace(
         filename = "../secret.txt" if path_kind == "relative" else str(secret)
 
     monkeypatch.setattr(
-        "ursa.tools.read_file_tool.read_text_from_file",
+        "ursa.util.parse.read_text_from_file",
         lambda path: pytest.fail("Rejected files must not be read"),
     )
     result = invoke_with_parent_run(
@@ -144,9 +137,7 @@ def test_read_file_uses_pdf_reader(
     def fail_text_reader(path: Path) -> str:
         raise AssertionError("read_text_file should not be called for PDFs")
 
-    monkeypatch.setattr(
-        "ursa.tools.read_file_tool.read_text_from_file", fake_pdf_reader
-    )
+    monkeypatch.setattr("ursa.util.parse.read_text_from_file", fake_pdf_reader)
     monkeypatch.setattr(parse, "read_text_file", fail_text_reader)
 
     result = invoke_with_parent_run(

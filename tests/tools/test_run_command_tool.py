@@ -6,6 +6,12 @@ import pytest
 from langchain.chat_models import BaseChatModel
 from langgraph.store.memory import InMemoryStore
 
+from tests.event_fixtures import (
+    FIXED_MONOTONIC_TIMESTAMP_NS,
+)
+from tests.event_fixtures import (
+    fixed_monotonic_timestamp as fixed_monotonic_timestamp,
+)
 from tests.tools.utils import (
     invoke_with_event_recorder,
     invoke_with_parent_run,
@@ -13,14 +19,20 @@ from tests.tools.utils import (
 )
 from ursa.tools.run_command_tool import SafetyAssessment, run_command
 
-FIXED_MONOTONIC_TIMESTAMP_NS = 123456789
-
 
 @pytest.fixture(autouse=True)
-def fixed_monotonic_timestamp(monkeypatch: pytest.MonkeyPatch) -> None:
+def available_sandbox(monkeypatch):
     monkeypatch.setattr(
-        "ursa.util.events.monotonic_ns",
-        lambda: FIXED_MONOTONIC_TIMESTAMP_NS,
+        "ursa.tools.run_command_tool.platform.system", lambda: "Linux"
+    )
+    monkeypatch.setattr(
+        "ursa.sandbox.linux.LinuxBwrapSandbox.sbx_path", "/test/bwrap"
+    )
+    monkeypatch.setattr(
+        "ursa.sandbox.linux.LinuxBwrapSandbox.is_working", lambda self: True
+    )
+    monkeypatch.setattr(
+        "ursa.sandbox.mac.MacSandbox.is_working", lambda self: True
     )
 
 
@@ -36,12 +48,11 @@ def _patch_safety_result(
     def fake_with_structured_output(self, schema):
         captured["schema"] = schema
 
-        class Invoker:
-            def invoke(self_inner, prompt):
-                captured["prompt"] = prompt
-                return {"is_safe": is_safe, "reason": reason}
+        def invoke(prompt):
+            captured["prompt"] = prompt
+            return {"is_safe": is_safe, "reason": reason}
 
-        return Invoker()
+        return SimpleNamespace(invoke=invoke)
 
     monkeypatch.setattr(
         chat_model.__class__,
@@ -84,7 +95,8 @@ def test_run_command_invokes_subprocess_in_workspace(
 
     assert result == "STDOUT:\noutput\nSTDERR:\n"
     assert Path(recorded["kwargs"]["cwd"]) == tmp_path
-    assert recorded["kwargs"]["shell"] is True
+    assert recorded["kwargs"]["shell"] is False
+    assert recorded["args"][0][-1] == "echo hi"
     assert recorded["kwargs"]["timeout"] == expected
     assert events[0] == (
         "ursa_agent_progress",

@@ -114,14 +114,8 @@ def should_continue(state: ExecutionState) -> Literal["review", "continue"]:
         A literal "review" if the last message has no tool calls,
         otherwise "continue".
     """
-    messages = state["messages"]
-    last_message = messages[-1]
-    # If there is no tool call, then review the work before finishing.
-    if not last_message.tool_calls:
-        return "review"
-    # Otherwise if there is, we continue.
-    else:
-        return "continue"
+    last_message = state["messages"][-1]
+    return "continue" if last_message.tool_calls else "review"
 
 
 def review_complete(state: ExecutionState) -> Literal["recap", "continue"]:
@@ -335,8 +329,6 @@ class ExecutionAgent(AgentWithTools, BaseAgent[ExecutionState]):
         events = self.events(config)
         new_state.setdefault("symlinkdir", {})
 
-        full_overwrite = False
-
         # 1.5) Check message history length, summarize, and patch dangling tool calls.
         new_state, full_overwrite = self.prepare_messages_context(
             new_state, system_prompt=self.executor_prompt
@@ -402,8 +394,7 @@ class ExecutionAgent(AgentWithTools, BaseAgent[ExecutionState]):
                 "messages": Overwrite(new_state["messages"]),
                 "symlinkdir": new_state["symlinkdir"],
             }
-        else:
-            return {"messages": response, "symlinkdir": new_state["symlinkdir"]}
+        return {"messages": response, "symlinkdir": new_state["symlinkdir"]}
 
     def _get_current_user_request(self, state: ExecutionState) -> str:
         """Return the user request for the current invoke.
@@ -438,7 +429,6 @@ class ExecutionAgent(AgentWithTools, BaseAgent[ExecutionState]):
         """
         new_state = deepcopy(state)
         events = self.events(config)
-        full_overwrite = False
 
         new_state, full_overwrite = self.prepare_messages_context(
             new_state, system_prompt=self.executor_prompt
@@ -522,7 +512,6 @@ class ExecutionAgent(AgentWithTools, BaseAgent[ExecutionState]):
         """
         new_state = deepcopy(state)
         events = self.events(config)
-        full_overwrite = False
 
         # 0) Check message history length, summarize, and patch dangling tool calls.
         new_state, full_overwrite = self.prepare_messages_context(
@@ -564,11 +553,10 @@ class ExecutionAgent(AgentWithTools, BaseAgent[ExecutionState]):
             if self.log_state:
                 self.write_state("execution_agent.json", new_state)
             return Overwrite(new_state)
-        else:
-            if self.log_state:
-                new_state["messages"].append(response)
-                self.write_state("execution_agent.json", new_state)
-            return {"messages": [recap_message, response]}
+        if self.log_state:
+            new_state["messages"].append(response)
+            self.write_state("execution_agent.json", new_state)
+        return {"messages": [recap_message, response]}
 
     def _populate_execution_graph(self, builder) -> None:
         """Add executor nodes and edges to ``builder`` without compiling it."""
@@ -604,7 +592,9 @@ class ExecutionAgent(AgentWithTools, BaseAgent[ExecutionState]):
         """Construct the standalone executor graph."""
         # Always bind a fresh model copy. Graphs can be rebuilt when tools change;
         # rebinding an already bound runnable is provider-dependent.
-        self.tool_llm = self.llm.model_copy().bind_tools(self.tools.values())
+        self.tool_llm = self.llm.model_copy().bind_tools(
+            list(self.tools.values())
+        )
         self._populate_execution_graph(self.graph)
 
     def format_result(self, state: ExecutionState) -> str:

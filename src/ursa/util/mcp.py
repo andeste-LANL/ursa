@@ -2,21 +2,98 @@ import asyncio
 import os
 import sys
 from collections.abc import Mapping
-from copy import deepcopy
 from datetime import timedelta
-from typing import Annotated, Any
+from typing import Any
 
 from langchain_core.tools import BaseTool
 from langchain_mcp_adapters.client import MultiServerMCPClient
-from mcp import StdioServerParameters
+from langchain_mcp_adapters.tools import convert_mcp_tool_to_langchain_tool
+from mcp import StdioServerParameters as StdioServerParameters
 from mcp.client.session_group import (
-    SseServerParameters,
-    StreamableHttpParameters,
+    ServerParameters as ServerParameters,
 )
-from pydantic import BaseModel, BeforeValidator, TypeAdapter, ValidationError
+from mcp.client.session_group import (
+    SseServerParameters as SseServerParameters,
+)
+from mcp.client.session_group import (
+    StreamableHttpParameters as StreamableHttpParameters,
+)
+from mcp.types import Tool as MCPTool
+from pydantic import ValidationError
 
 from ursa.util.http import build_mcp_httpx_async_client
-from ursa.util.secrets import SecretTemplate
+from ursa.util.secrets import SecretReference
+
+_PARAMETER_TYPES = {
+    "stdio": StdioServerParameters,
+    "streamable_http": StreamableHttpParameters,
+    "sse": SseServerParameters,
+}
+
+
+def parse_server_parameters(config: Any) -> ServerParameters:
+    """Validate file settings with the SDK, retaining supplied SDK objects."""
+    if isinstance(config, tuple(_PARAMETER_TYPES.values())):
+        return config
+    if not isinstance(config, dict):
+        raise ValueError(
+            "MCP server configuration must be a mapping or parameters"
+        )
+    payload = dict(config)
+    kind = payload.pop("transport", None)
+    if isinstance(headers := payload.get("headers"), dict):
+        payload["headers"] = {
+            name: SecretReference.maybe_validate(value)
+            for name, value in headers.items()
+        }
+    if kind is not None:
+        cls = _PARAMETER_TYPES.get(str(kind).replace("-", "_"))
+        if cls is None:
+            raise ValueError(f"Unsupported MCP transport {kind!r}")
+        return cls(**payload)
+    # Legacy inference prefers stdio, then HTTP, then SSE.
+    for cls in _PARAMETER_TYPES.values():
+        try:
+            return cls(**payload)
+        except ValidationError:
+            continue
+    raise ValueError("Unable to determine transport for MCP server")
+
+
+validate_server_parameters = parse_server_parameters
+
+
+def transport(config: ServerParameters) -> str:
+    config = parse_server_parameters(config)
+    return next(
+        kind
+        for kind, cls in _PARAMETER_TYPES.items()
+        if isinstance(config, cls)
+    )
+
+
+def serialize_server_parameters(
+    config: ServerParameters,
+    *,
+    exclude_defaults: bool = False,
+    exclude_none: bool = True,
+    exclude_unset: bool = False,
+):
+    config = parse_server_parameters(config)
+    values = config.model_dump(
+        exclude_defaults=exclude_defaults,
+        exclude_none=exclude_none,
+        exclude_unset=exclude_unset,
+    )
+    return {
+        "transport": transport(config),
+        **{
+            key: value.total_seconds()
+            if isinstance(value, timedelta)
+            else value
+            for key, value in values.items()
+        },
+    }
 
 
 class UrsaMCPClient(MultiServerMCPClient):
@@ -66,71 +143,102 @@ async def load_mcp_tools_with_sources(
     return tools, sources
 
 
-def validate_server_parameters(config: dict):
-    if not isinstance(config, dict):
-        return config
-    transport_hint = config.get("transport")
-    payload = {k: v for k, v in config.items() if k != "transport"}
-    if isinstance(headers := payload.get("headers"), dict):
-        payload["headers"] = {
-            name: SecretTemplate.maybe_validate(value)
-            for name, value in headers.items()
-        }
-    if transport_hint == "stdio":
-        return StdioServerParameters(**payload)
-    elif transport_hint == "sse":
-        return SseServerParameters(**payload)
-    elif transport_hint in ["streamable_http", "streamable-http"]:
-        return StreamableHttpParameters(**payload)
-    elif transport_hint is None:
-        # Let Pydantic infer (backwards compatibility)
-        for candidate in (
-            StdioServerParameters,
-            StreamableHttpParameters,
-            SseServerParameters,
+def mcp_tool_specs_from_details(
+    details: list[Mapping[str, Any]],
+) -> list[dict[str, Any]]:
+    """Extract transport-safe MCP schemas from a runner's tool description.
+
+    Tool discovery opens a network session and can dominate child-process
+    startup. The host captures the root agent's already-discovered schemas and
+    passes these small, serializable specs to equivalent child agents. A child
+    still builds its own client connection for actual invocations.
+    """
+    specs: list[dict[str, Any]] = []
+    for detail in details:
+        server = detail.get("mcp_server")
+        name = detail.get("name")
+        # Prefer the exact MCP input schema over the tool's display schema.
+        # Some LangChain wrappers enrich their display schema with generated
+        # titles and descriptions; those must not alter what we send back to
+        # the MCP adapter.
+        schema = detail.get("mcp_input_schema", detail.get("schema"))
+        if not (
+            isinstance(server, str)
+            and server
+            and isinstance(name, str)
+            and name
+            and isinstance(schema, Mapping)
         ):
-            try:
-                return candidate(**payload)
-            except ValidationError:
-                continue
-        raise ValueError(
-            f"Unable to determine transport for MCP server '{config}'. "
-            "Provide 'transport' with one of: stdio, sse, streamable_http."
+            continue
+        specs.append({
+            "server": server,
+            "name": name,
+            "description": str(detail.get("description") or ""),
+            "input_schema": dict(schema),
+            **(
+                {"metadata": dict(detail["mcp_metadata"])}
+                if isinstance(detail.get("mcp_metadata"), Mapping)
+                else {}
+            ),
+        })
+    return specs
+
+
+def mcp_tools_from_specs(
+    client: MultiServerMCPClient,
+    specs: list[Mapping[str, Any]],
+) -> tuple[list[BaseTool], dict[str, str]]:
+    """Rebuild MCP wrappers from captured schemas without rediscovery I/O."""
+    connections = getattr(client, "connections", None)
+    if not isinstance(connections, Mapping):
+        raise TypeError("MCP client does not expose connection settings")
+    tools: list[BaseTool] = []
+    sources: dict[str, str] = {}
+    for spec in specs:
+        server = spec.get("server")
+        name = spec.get("name")
+        schema = spec.get("input_schema")
+        if not (
+            isinstance(server, str)
+            and isinstance(name, str)
+            and isinstance(schema, Mapping)
+        ):
+            raise ValueError("Invalid cached MCP tool specification")
+        try:
+            connection = connections[server]
+        except KeyError:
+            raise ValueError(
+                f"Cached MCP tool {name!r} refers to unknown server {server!r}"
+            ) from None
+        tool = MCPTool(
+            name=name,
+            description=str(spec.get("description") or ""),
+            inputSchema=dict(schema),
         )
-    raise ValueError(
-        f"Unsupported MCP transport '{transport_hint}' for server '{config}'."
-    )
-
-
-ServerParameters = Annotated[
-    StdioServerParameters | SseServerParameters | StreamableHttpParameters,
-    BeforeValidator(validate_server_parameters),
-]
-_SERVER_PARAMETERS_ADAPTER = TypeAdapter(ServerParameters)
-
-
-def parse_server_parameters(config: Any) -> ServerParameters:
-    """Parse one MCP server with the canonical runtime configuration type."""
-    return _SERVER_PARAMETERS_ADAPTER.validate_python(deepcopy(config))
-
-
-def transport(sp: ServerParameters) -> str:
-    if isinstance(sp, StdioServerParameters):
-        return "stdio"
-    elif isinstance(sp, StreamableHttpParameters):
-        return "streamable_http"
-    elif isinstance(sp, SseServerParameters):
-        return "sse"
-    raise RuntimeError("Transport for {sp} is unknown")
+        wrapped = convert_mcp_tool_to_langchain_tool(
+            None,
+            tool,
+            connection=connection,
+            server_name=server,
+        )
+        metadata = spec.get("metadata")
+        if metadata is not None:
+            if not isinstance(metadata, Mapping):
+                raise ValueError("Invalid cached MCP tool metadata")
+            # Preserve the adapter's annotations and _meta, including hints
+            # such as readOnlyHint/destructiveHint used by tool consumers.
+            wrapped.metadata = dict(metadata)
+        tools.append(wrapped)
+        sources[wrapped.name] = server
+    return tools, sources
 
 
 def start_mcp_client(
-    server_configs: dict[str, ServerParameters | dict],
+    server_configs: Mapping[str, ServerParameters | dict],
 ) -> UrsaMCPClient:
     client_config = {}
     for server, config in server_configs.items():
-        if not isinstance(config, BaseModel):
-            config = parse_server_parameters(config)
+        config = parse_server_parameters(config)
         connection = {
             **config.model_dump(),
             "transport": transport(config),
@@ -140,7 +248,7 @@ def start_mcp_client(
                 name: _resolve_header(value, server)
                 for name, value in headers.items()
             }
-        if isinstance(config, (SseServerParameters, StreamableHttpParameters)):
+        if connection["transport"] != "stdio":
             connection["httpx_client_factory"] = build_mcp_httpx_async_client
         client_config[server] = connection
     return UrsaMCPClient(client_config)
@@ -148,38 +256,19 @@ def start_mcp_client(
 
 def _resolve_header(value, server_name: str):
     """Resolve a typed secret template in an MCP HTTP header."""
-    if isinstance(value, dict):
-        value = SecretTemplate.model_validate(value)
-    if isinstance(value, SecretTemplate):
-        rendered = value.get_secret_value(server_name)
+    reference = (
+        SecretReference.model_validate(value)
+        if isinstance(value, dict)
+        else value
+    )
+    if isinstance(reference, SecretReference):
+        rendered = reference.bind_keyring_name(server_name).get_secret_value()
         if rendered is None:
             raise ValueError(
                 f"Secret for MCP server '{server_name}' is not set"
             )
         return rendered
     return value
-
-
-def serialize_server_parameters(
-    config: ServerParameters,
-    *,
-    exclude_defaults: bool = True,
-    exclude_none: bool = True,
-    exclude_unset: bool = False,
-):
-    """Serialize MCP server parameters for a YAML/JSON config boundary."""
-    serialized = {
-        "transport": transport(config),
-        **config.model_dump(
-            exclude_defaults=exclude_defaults,
-            exclude_none=exclude_none,
-            exclude_unset=exclude_unset,
-        ),
-    }
-    for k, v in serialized.items():
-        if isinstance(v, timedelta):
-            serialized[k] = v.total_seconds()
-    return serialized
 
 
 # Backwards-compatible private spelling retained for downstream imports.

@@ -38,3 +38,6 @@ scratch/
 # Jupyter-generated files
 .ipynb_checkpoints
 Untitled.*
+
+# SQLite store initialization locks shared across agent processes
+*.sqlite.setup.lock
