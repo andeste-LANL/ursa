@@ -156,8 +156,9 @@ roles:
   be set on the tier. Set a field to `null` on the tier to stop inheriting it.
 - `standard` is reserved for `llm_model`. `roles: {safety: standard}` is
   allowed and means the main model.
-- A role that names an unknown tier is an error. An unknown role name only
-  logs a warning.
+- A role that names an unknown tier is an error. A role name that is neither
+  `safety` nor a known [delegation role](../agents/delegation.md) logs a
+  warning when the configuration is loaded and has no effect.
 - Tiers are built at startup, so a missing key or unreachable model fails
   immediately. When you switch models with `/model`, tiers follow the new
   endpoint. If a tier cannot be rebuilt, the switch still succeeds and the
@@ -166,6 +167,8 @@ roles:
   before blocking the command. With the sandbox disabled (`URSA_SBX=0`), the
   check always uses the main model.
 - `ursa self doctor` probes each tier a role uses.
+- Roles other than `safety` choose the model of a
+  [delegated role](../agents/delegation.md).
 
 The web dashboard does not support tiers yet and ignores `models` and `roles`.
 

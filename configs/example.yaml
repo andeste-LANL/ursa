@@ -22,10 +22,21 @@ llm_model:
 # models:
 #   fast:
 #     model: openai:gpt-5-nano
-# Roles pick the tier a task runs on; only `safety` (the run_command safety
-# check) is supported today. A role with no entry uses llm_model.
+# Roles pick the tier a task runs on: `safety` (the run_command safety check)
+# or a delegation role. A role with no entry uses llm_model.
 # roles:
 #   safety: fast
+#   code-implementer: fast
+# The chat agent may hand jobs to these roles (built-in code-implementer,
+# derivation, technical-reviewer, or your own under agent_roles). Unset: no
+# delegate tool.
+# delegates: [code-implementer]
+# agent_roles:
+#   doc-writer:
+#     description: Writes Markdown documentation from an outline.
+#     prompt: You write documentation. Follow the brief exactly.
+#     tools: [read_file, write_code, edit_code]
+#     max_turns: 20
 emb_model:
   # Embedding options also depend on the provider:
   # https://reference.langchain.com/python/langchain/embeddings/#langchain.embeddings.init_embeddings

@@ -90,6 +90,7 @@ nav:
   - Agents:
       - Overview: agents/index.md
       - Chat Agent: agents/chat.md
+      - Delegating to roles: agents/delegation.md
       - Acquisition Agents:
           - Overview: agents/acquisition/index.md
           - arXiv Agent: agents/acquisition/arxiv.md

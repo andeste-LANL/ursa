@@ -37,6 +37,8 @@ print(agent.format_result(state))
 |-----------|------|---------|-------------|
 | `llm` | `BaseChatModel` | required | Language model used for chat and tool selection. |
 | `use_web` | `bool` | `False` | When true, adds web, OSTI, and arXiv search tools. |
+| `delegates` | `list[str]` | `None` | Role names the agent may hand jobs to through a `delegate` tool; see [Delegating to roles](delegation.md). |
+| `agent_roles` | `dict` | `None` | Role definitions that add to or replace the built-in roles. |
 | `**kwargs` | `dict` | `{}` | Passed to `BaseAgent` / `AgentWithTools`, including workspace, persistence, group, RAG tool, MCP, and checkpoint-related options. |
 
 ## Context summarization
