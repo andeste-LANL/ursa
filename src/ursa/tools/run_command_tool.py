@@ -1,3 +1,4 @@
+import logging
 import os
 import platform
 import subprocess
@@ -27,6 +28,17 @@ from ursa.util.types import (
     ascii_validation_message,
     validate_ascii,
 )
+
+logger = logging.getLogger(__name__)
+
+
+def _model_name(llm) -> str | None:
+    """Best-effort model name for telemetry."""
+    for attr in ("model_name", "model"):
+        value = getattr(llm, attr, None)
+        if isinstance(value, str):
+            return value
+    return None
 
 
 class SafetyAssessment(BaseModel):
@@ -91,22 +103,49 @@ def run_command(query: str, runtime: ToolRuntime[AgentContext]) -> str:
             is_safe=True, reason=f"User set safety level to {prompt_level}"
         )
     else:
-        safety_result = invoke_structured(
-            llm,
-            SafetyAssessment,
-            get_safety_prompt(
-                query, safe_codes, edited_files, prompt_level=prompt_level
-            ),
-            context="run_command safety assessment",
-            fallback=SafetyAssessment(
-                is_safe=False,
-                reason=(
-                    "Could not parse command safety assessment from the model. "
-                    "Command blocked."
-                ),
-            ),
-            repair=1,
+        safety_prompt = get_safety_prompt(
+            query, safe_codes, edited_files, prompt_level=prompt_level
         )
+        blocked = SafetyAssessment(
+            is_safe=False,
+            reason=(
+                "Could not parse command safety assessment from the model. "
+                "Command blocked."
+            ),
+        )
+        # Without the sandbox this check is the only barrier, so it always
+        # runs on the main model.
+        sandboxed = os.getenv("URSA_SBX", "1") == "1"
+        safety_llm = runtime.context.llm_for("safety") if sandboxed else llm
+        safety_result = None
+        if safety_llm is not llm:
+            try:
+                safety_result = invoke_structured(
+                    safety_llm,
+                    SafetyAssessment,
+                    safety_prompt,
+                    config={
+                        "metadata": {"model": _model_name(safety_llm)},
+                        "tags": ["safety"],
+                    },
+                    context="run_command safety assessment (safety role)",
+                    repair=1,
+                )
+            except Exception as exc:
+                # A failing check model is not a verdict on the command; ask
+                # the main model before blocking.
+                logger.warning(
+                    "Safety-role model failed (%s); retrying on main model", exc
+                )
+        if safety_result is None:
+            safety_result = invoke_structured(
+                llm,
+                SafetyAssessment,
+                safety_prompt,
+                context="run_command safety assessment",
+                fallback=blocked,
+                repair=1,
+            )
 
         if not safety_result.is_safe:
             tool_response = f"[UNSAFE] That command `{query}` was deemed unsafe and cannot be run.\nFor reason: {safety_result.reason}"

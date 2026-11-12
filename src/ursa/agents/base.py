@@ -27,7 +27,7 @@ import weakref
 from abc import ABC, abstractmethod
 from contextvars import ContextVar
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import cached_property
 from pathlib import Path
 from types import MappingProxyType
@@ -151,6 +151,13 @@ class AgentContext:
 
     rag_tool_return_k: int = 10
     """Number of chunks retrieved by persisted RAG tools."""
+
+    role_llms: Mapping[str, BaseChatModel] = field(default_factory=dict)
+    """Chat models for named roles (e.g. ``safety``); see `llm_for`."""
+
+    def llm_for(self, role: str) -> BaseChatModel:
+        """Chat model for ``role``, or the main ``llm`` if it has none."""
+        return self.role_llms.get(role, self.llm)
 
 
 def _to_snake(s: str) -> str:
@@ -306,11 +313,14 @@ class BaseAgent(Generic[TState], ABC):
         rag_tool_group: str | None = None,
         rag_tool_embedding: Embeddings | None = None,
         rag_tool_return_k: int = 10,
+        role_llms: Optional[Mapping[str, BaseChatModel]] = None,
     ):
         """Initializes the base agent with a language model and optional configurations.
 
         Args:
             llm: a BaseChatModel instance.
+            role_llms: Optional chat models for named roles (e.g. ``safety``).
+                A role without an entry uses ``llm``.
             tokens_before_summarize: Fallback threshold when the model context
                 window is unknown. Otherwise summarize at 70% of that window.
             checkpointer: Optional checkpoint saver for persisting agent state.
@@ -320,12 +330,15 @@ class BaseAgent(Generic[TState], ABC):
             thread_id: Unique identifier for this agent instance. Generated if not
                        provided.
         """
-        llm = llm.bind(
-            extra_headers={
-                "User-Agent": f"ursa/{URSA_VERSION}",
-                "x-ursa-user-agent": f"ursa/{URSA_VERSION}",
-            }
-        )
+        headers = {
+            "User-Agent": f"ursa/{URSA_VERSION}",
+            "x-ursa-user-agent": f"ursa/{URSA_VERSION}",
+        }
+        llm = llm.bind(extra_headers=headers)
+        self.role_llms: dict[str, BaseChatModel] = {
+            role: role_llm.bind(extra_headers=headers)
+            for role, role_llm in (role_llms or {}).items()
+        }
         if otel_metrics is not None:
             import warnings
 
@@ -354,6 +367,8 @@ class BaseAgent(Generic[TState], ABC):
         self.rag_tool_embedding = rag_tool_embedding
         self.rag_tool_return_k = rag_tool_return_k
         enforce_model_group_policy(self.llm, self.group)
+        for role_llm in self.role_llms.values():
+            enforce_model_group_policy(role_llm, self.group)
         if (
             not group_root_dir(self.group).exists()
             and self.group != DEFAULT_GROUP_NAME
@@ -425,6 +440,7 @@ class BaseAgent(Generic[TState], ABC):
             rag_tools=self.rag_tools,
             rag_tool_group=self.rag_tool_group,
             rag_tool_return_k=self.rag_tool_return_k,
+            role_llms=self.role_llms,
         )
 
     @staticmethod

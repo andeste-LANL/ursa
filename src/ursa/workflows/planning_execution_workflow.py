@@ -99,6 +99,7 @@ class PlanningExecutionAgent(BaseAgent[PlanExecuteState]):
             "rag_tool_group": self.rag_tool_group,
             "rag_tool_embedding": self.rag_tool_embedding,
             "rag_tool_return_k": self.rag_tool_return_k,
+            "role_llms": self.role_llms,
             "max_single_tool_message_tokens": (
                 self.max_single_tool_message_tokens
             ),

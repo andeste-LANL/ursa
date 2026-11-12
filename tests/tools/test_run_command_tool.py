@@ -551,3 +551,115 @@ def test_run_command_reports_subprocess_errors(
     )
 
     assert "OSError: boom" in result
+
+
+class _SafetyModel:
+    """Minimal chat model whose structured output is scripted."""
+
+    def __init__(self, verdict=None, error: Exception | None = None):
+        self.verdict = verdict
+        self.error = error
+        self.calls: list[dict] = []
+
+    def with_structured_output(self, schema, **_kwargs):
+        model = self
+
+        class Invoker:
+            def invoke(self_inner, prompt, config=None):
+                model.calls.append({"prompt": prompt, "config": config})
+                if model.error is not None:
+                    raise model.error
+                return model.verdict
+
+        return Invoker()
+
+
+def _verdict(is_safe: bool) -> dict:
+    return {"is_safe": is_safe, "reason": "scripted"}
+
+
+def _run_with_models(tmp_path, main, safety, monkeypatch, sandbox="0"):
+    monkeypatch.delenv("URSA_SAFETY_LEVEL", raising=False)
+    monkeypatch.setenv("URSA_SBX", sandbox)
+    runtime = make_runtime(tmp_path, main, role_llms={"safety": safety})
+    result, _ = invoke_with_event_recorder(
+        run_command.func, "echo hi", runtime=runtime
+    )
+    return result
+
+
+def test_run_command_uses_safety_role_model(monkeypatch, tmp_path: Path):
+    main, safety = _SafetyModel(_verdict(False)), _SafetyModel(_verdict(True))
+    # A sandbox is needed for the role model to be used; stub the backend so
+    # the test does not depend on the host sandbox.
+    monkeypatch.setattr(
+        "ursa.tools.run_command_tool.MacSandbox", _FakeSandbox, raising=True
+    )
+    monkeypatch.setattr(
+        "ursa.tools.run_command_tool.LinuxBwrapSandbox",
+        _FakeSandbox,
+        raising=True,
+    )
+    result = _run_with_models(tmp_path, main, safety, monkeypatch, sandbox="1")
+
+    assert result.startswith("STDOUT:")
+    assert len(safety.calls) == 1 and not main.calls
+    assert safety.calls[0]["config"]["tags"] == ["safety"]
+
+
+def test_run_command_safety_role_blocks_unsafe(monkeypatch, tmp_path: Path):
+    main, safety = _SafetyModel(_verdict(True)), _SafetyModel(_verdict(False))
+    monkeypatch.setattr(
+        "ursa.tools.run_command_tool.MacSandbox", _FakeSandbox, raising=True
+    )
+    monkeypatch.setattr(
+        "ursa.tools.run_command_tool.LinuxBwrapSandbox",
+        _FakeSandbox,
+        raising=True,
+    )
+    result = _run_with_models(tmp_path, main, safety, monkeypatch, sandbox="1")
+
+    assert result.startswith("[UNSAFE]")
+    assert not main.calls
+
+
+def test_run_command_retries_on_main_model_when_safety_role_errors(
+    monkeypatch, tmp_path: Path
+):
+    main = _SafetyModel(_verdict(True))
+    safety = _SafetyModel(error=RuntimeError("gateway down"))
+    monkeypatch.setattr(
+        "ursa.tools.run_command_tool.MacSandbox", _FakeSandbox, raising=True
+    )
+    monkeypatch.setattr(
+        "ursa.tools.run_command_tool.LinuxBwrapSandbox",
+        _FakeSandbox,
+        raising=True,
+    )
+    result = _run_with_models(tmp_path, main, safety, monkeypatch, sandbox="1")
+
+    assert result.startswith("STDOUT:")
+    assert safety.calls and len(main.calls) == 1
+
+
+def test_run_command_uses_main_model_when_sandbox_disabled(
+    monkeypatch, tmp_path: Path
+):
+    main, safety = _SafetyModel(_verdict(True)), _SafetyModel(_verdict(True))
+    result = _run_with_models(tmp_path, main, safety, monkeypatch, sandbox="0")
+
+    assert result.startswith("STDOUT:")
+    assert len(main.calls) == 1 and not safety.calls
+
+
+class _FakeSandbox:
+    backend = "fake"
+
+    def __init__(self, **_kwargs):
+        pass
+
+    def is_working(self):
+        return True
+
+    def execute(self, query):
+        return SimpleNamespace(stdout="hi\n", stderr="", returncode=0)

@@ -16,9 +16,11 @@ from typing import TYPE_CHECKING, Any
 
 from ursa import agents
 from ursa.cli.config import (
+    STANDARD_TIER,
     ChatModelConfig,
     EmbModelConfig,
     UrsaConfig,
+    resolve_tiers,
     resolve_ursa_config,
 )
 from ursa.security import (
@@ -118,8 +120,10 @@ class AgentHITL:
         def build_agent():
             nonlocal mcp_client
             if dependencies is not None:
-                model, embedding, mcp_client = dependencies()
+                model, embedding, mcp_client, role_llms = dependencies()
                 kwargs.setdefault("llm", model)
+                if role_llms:
+                    kwargs.setdefault("role_llms", role_llms)
                 if "rag_tools" in kwargs:
                     kwargs.setdefault("rag_tool_embedding", embedding)
                 if kwargs.get("rerank") == "embedding":
@@ -259,6 +263,8 @@ class HITL:
         )
         self.group = self.config.group
 
+        self.role_llm_error: str | None = None
+
         self.agents: dict[str, AgentHITL] = {}
         for agent_name, agent_class_name, deps in [
             ("chat", "ChatAgent", None),
@@ -322,6 +328,11 @@ class HITL:
         return model
 
     @cached_property
+    def role_llms(self) -> dict[str, BaseChatModel]:
+        # Built with the first agent, so a bad tier fails there, not at import.
+        return self._build_role_llms(self.config.llm_model)
+
+    @cached_property
     def embedding(self):
         if self.config.emb_model is None:
             return None
@@ -351,6 +362,7 @@ class HITL:
                 self.model,
                 self.embedding if needs_embedding else None,
                 self.mcp_client,
+                self.role_llms,
             )
 
     async def _get_checkpointer(
@@ -443,6 +455,51 @@ class HITL:
         built_agent.checkpointer = async_checkpointer
         self._runtime_checkpointers.append(async_checkpointer)
 
+    def _build_role_llms(
+        self, main: ChatModelConfig
+    ) -> dict[str, BaseChatModel]:
+        """Build the chat model for each role that names a non-standard tier.
+
+        Tiers are derived from ``main`` so that they follow it to a new
+        endpoint when the user switches models. Raises if a tier cannot be
+        built.
+        """
+        tiers = resolve_tiers(self.config, main)
+        built: dict[str, BaseChatModel] = {}
+        by_tier: dict[str, BaseChatModel] = {}
+        for role, tier_name in self.config.roles.items():
+            if tier_name == STANDARD_TIER:
+                continue
+            if tier_name not in by_tier:
+                tier = tiers[tier_name]
+                validate_model_provider(tier, "chat")
+                llm = tier.init_chat_model()
+                enforce_model_group_policy(llm, self.group)
+                by_tier[tier_name] = llm
+            built[role] = by_tier[tier_name]
+        return built
+
+    def _rebuild_role_llms(
+        self, main: ChatModelConfig
+    ) -> dict[str, BaseChatModel]:
+        """Role models for a new main model; the main model on failure.
+
+        The user's switch must not fail because a side model did, so a tier
+        that cannot be built is dropped and its roles use the main model.
+        """
+        try:
+            return self._build_role_llms(main)
+        except Exception as exc:
+            logging.warning(
+                "Could not rebuild model tiers for %s; roles %s use the main "
+                "model: %s",
+                main.model,
+                sorted(self.config.roles),
+                exc,
+            )
+            self.role_llm_error = str(exc)
+            return {}
+
     async def _get_agent(self, name: str) -> AgentHITL:
         agent = self.agents[name]
         await agent.instantiate(
@@ -515,6 +572,7 @@ class HITL:
         await asyncio.to_thread(validate_model_provider, resolved, "chat")
         model = await asyncio.to_thread(resolved.init_chat_model)
         enforce_model_group_policy(model, self.group)
+        role_llms = await asyncio.to_thread(self._rebuild_role_llms, resolved)
 
         async def apply_reconfiguration() -> None:
             async with self._agent_transition():
@@ -522,6 +580,7 @@ class HITL:
                     raise RuntimeError("HITL runtime is closed")
                 await self._close_instantiated_agents()
                 self.model = model
+                self.role_llms = role_llms
                 self.config.llm_model = resolved
                 self.inference_provider = inference_provider
                 # The handoff is kept: like the history it survives a model
@@ -572,6 +631,9 @@ class HITL:
                 resolved_embedding.init_embedding
             )
             enforce_model_group_policy(new_embedding, self.group)
+        role_llms = await asyncio.to_thread(
+            self._rebuild_role_llms, resolved_chat
+        )
 
         async def apply_reconfiguration() -> None:
             async with self._agent_transition():
@@ -579,6 +641,7 @@ class HITL:
                     raise RuntimeError("HITL runtime is closed")
                 await self._close_instantiated_agents()
                 self.model = new_chat
+                self.role_llms = role_llms
                 self.embedding = new_embedding
                 self.config.llm_model = resolved_chat
                 self.config.emb_model = resolved_embedding

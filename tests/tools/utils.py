@@ -19,6 +19,7 @@ def make_runtime(
     limit: int = 3000,
     store: BaseStore | None = None,
     config: dict[str, Any] | None = None,
+    role_llms: dict[str, BaseChatModel] | None = None,
 ) -> ToolRuntime[AgentContext]:
     """Construct a minimal ToolRuntime populated with AgentContext."""
     return ToolRuntime(
@@ -30,6 +31,7 @@ def make_runtime(
             den=None,
             workspace=workspace,
             tool_character_limit=limit,
+            role_llms=role_llms or {},
         ),
         config=config or {"metadata": {"thread_id": thread_id}},
         stream_writer=lambda _: None,

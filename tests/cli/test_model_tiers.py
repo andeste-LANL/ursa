@@ -1,0 +1,269 @@
+from unittest.mock import MagicMock
+
+import pytest
+from pydantic import ValidationError
+
+from ursa.agents.base import AgentContext
+from ursa.cli.config import (
+    TierConfig,
+    UrsaConfig,
+    resolve_tiers,
+    resolve_ursa_config,
+)
+from ursa.cli.runtime import HITL
+
+PROVIDERS = {"gw": {"base_url": "https://gw.example/v1"}}
+MAIN = {
+    "model": "openai:main-model",
+    "inference_provider": "gw",
+    "reasoning_effort": "high",
+    "profile": {"max_input_tokens": 1000},
+}
+
+
+def _config(**overrides) -> UrsaConfig:
+    values = {
+        "inference_providers": PROVIDERS,
+        "llm_model": MAIN,
+        "models": {
+            "fast": {"model": "openai:small-model", "reasoning_effort": "low"}
+        },
+        "roles": {"safety": "fast"},
+    }
+    return UrsaConfig.model_validate(values | overrides)
+
+
+def test_tier_inherits_endpoint_but_not_model_specific_fields():
+    tier = resolve_tiers(resolve_ursa_config(_config()))["fast"]
+
+    assert tier.model == "small-model"
+    assert tier.model_provider == "openai"
+    assert tier.inference_provider == "gw"
+    assert tier.base_url == "https://gw.example/v1"
+    assert tier.model_extra == {"reasoning_effort": "low"}  # no profile
+
+
+def test_tier_endpoint_override_replaces_inherited_endpoint():
+    config = _config(
+        models={
+            "fast": {"model": "openai:small-model", "base_url": "https://o/v1"}
+        }
+    )
+    tier = resolve_tiers(config)["fast"]
+
+    assert tier.base_url == "https://o/v1"
+    assert tier.inference_provider is None
+
+
+def test_tier_can_opt_out_of_inheriting_a_field():
+    config = _config(
+        models={"fast": {"model": "openai:small-model", "ssl_verify": False}}
+    )
+
+    assert resolve_tiers(config)["fast"].ssl_verify is False
+
+
+def test_resolution_is_idempotent_and_does_not_write_back():
+    config = _config()
+    first = resolve_ursa_config(config)
+    second = resolve_ursa_config(first)
+
+    assert first.models == config.models == second.models
+    assert resolve_tiers(first)["fast"] == resolve_tiers(second)["fast"]
+    assert resolve_tiers(config)["fast"].base_url == "https://gw.example/v1"
+
+
+def test_unknown_tier_in_roles_is_an_error():
+    with pytest.raises(ValidationError, match="unknown tier 'nope'"):
+        _config(roles={"safety": "nope"})
+
+
+def test_standard_tier_is_reserved_but_usable_in_roles():
+    with pytest.raises(ValidationError, match="reserved"):
+        _config(models={"standard": {"model": "openai:x"}})
+    assert _config(roles={"safety": "standard"}).roles == {"safety": "standard"}
+
+
+def test_unknown_inference_provider_in_tier_is_an_error():
+    with pytest.raises(ValidationError, match="unknown inference_provider"):
+        _config(
+            models={
+                "fast": {"model": "openai:h", "inference_provider": "missing"}
+            }
+        )
+
+
+def test_tier_rejects_base_url_with_inference_provider():
+    with pytest.raises(ValidationError, match="cannot both"):
+        TierConfig.model_validate({
+            "model": "x",
+            "base_url": "https://a",
+            "inference_provider": "gw",
+        })
+
+
+def test_tier_without_model_fails_at_resolution():
+    config = _config(models={"fast": {"reasoning_effort": "low"}})
+
+    with pytest.raises(ValueError, match="models.fast must set 'model'"):
+        resolve_ursa_config(config)
+
+
+def test_tier_literal_secret_is_rejected_on_save():
+    config = _config(
+        models={
+            "fast": {"model": "openai:small-model", "api_key": "sk-literal"}
+        }
+    )
+
+    with pytest.raises(ValueError, match="Literal secrets"):
+        config.editable_values()
+
+
+def test_tier_merge_keeps_endpoint_exclusive():
+    base = TierConfig.model_validate({"model": "a", "inference_provider": "gw"})
+    merged = base.model_merge({"base_url": "https://x/v1"})
+
+    assert merged.base_url == "https://x/v1"
+    assert merged.inference_provider is None
+    back = merged.model_merge({"inference_provider": "gw"})
+    assert back.inference_provider == "gw" and back.base_url is None
+
+
+def test_no_tiers_configured_changes_nothing():
+    config = UrsaConfig.model_validate({
+        "llm_model": MAIN,
+        "inference_providers": PROVIDERS,
+    })
+
+    assert config.models == {} and config.roles == {}
+    assert resolve_tiers(config) == {}
+
+
+def test_context_llm_for_falls_back_to_main():
+    main, safety = MagicMock(name="main"), MagicMock(name="safety")
+    kwargs = dict(llm=main, workspace=".", agent_name="a", group="g", den=None)
+
+    assert AgentContext(**kwargs).llm_for("safety") is main
+    ctx = AgentContext(**kwargs, role_llms={"safety": safety})
+    assert ctx.llm_for("safety") is safety
+    assert ctx.llm_for("other") is main
+
+
+@pytest.fixture(autouse=True)
+def _no_provider_validation(monkeypatch):
+    monkeypatch.setattr(
+        "ursa.cli.runtime.validate_model_provider", lambda _c, _t: None
+    )
+
+
+@pytest.fixture
+def built_models(monkeypatch):
+    """Record each model `init_chat_model` is asked to build."""
+    built = []
+
+    def fake_init(**kwargs):
+        model = MagicMock(name=kwargs["model"])
+        model.bind.return_value = model
+        built.append(kwargs)
+        return model
+
+    monkeypatch.setattr("ursa.cli.config.init_chat_model", fake_init)
+    monkeypatch.setattr(
+        "ursa.cli.runtime.start_mcp_client", lambda servers: None
+    )
+    return built
+
+
+async def test_hitl_builds_role_models_and_shares_them_per_tier(
+    tmp_path, built_models
+):
+    config = _config(
+        workspace=tmp_path,
+        roles={"safety": "fast", "summary": "fast", "x": "standard"},
+    )
+    hitl = HITL(config)
+    try:
+        assert sorted(hitl.role_llms) == ["safety", "summary"]
+        assert hitl.role_llms["safety"] is hitl.role_llms["summary"]
+        assert [k["model"] for k in built_models] == [
+            "main-model",
+            "small-model",
+        ]
+    finally:
+        await hitl.aclose()
+
+
+async def test_hitl_without_roles_builds_no_role_models(tmp_path, built_models):
+    hitl = HITL(UrsaConfig(workspace=tmp_path))
+    try:
+        assert hitl.role_llms == {}
+    finally:
+        await hitl.aclose()
+
+
+async def test_reconfigure_model_rebuilds_tiers_on_new_endpoint(
+    tmp_path, built_models
+):
+    config = _config(
+        workspace=tmp_path,
+        inference_providers=PROVIDERS | {"other": {"base_url": "https://o/v1"}},
+    )
+    hitl = HITL(config)
+    try:
+        before = hitl.role_llms["safety"]
+        await hitl.reconfigure_model("openai:large-model", "other")
+
+        assert hitl.role_llms["safety"] is not before
+        assert built_models[-1]["model"] == "small-model"
+        assert built_models[-1]["base_url"] == "https://o/v1"
+        assert hitl.role_llm_error is None
+    finally:
+        await hitl.aclose()
+
+
+async def test_reconfigure_model_survives_tier_failure(
+    tmp_path, built_models, monkeypatch
+):
+    hitl = HITL(_config(workspace=tmp_path))
+    try:
+        monkeypatch.setattr(
+            "ursa.cli.runtime.validate_model_provider",
+            MagicMock(side_effect=[None, ValueError("tier down")]),
+        )
+        await hitl.reconfigure_model("openai:large-model", "gw")
+
+        assert hitl.config.llm_model.model == "large-model"
+        assert hitl.role_llms == {}
+        assert "tier down" in hitl.role_llm_error
+    finally:
+        await hitl.aclose()
+
+
+async def test_hitl_startup_fails_loudly_when_tier_cannot_be_built(
+    tmp_path, built_models, monkeypatch
+):
+    monkeypatch.setattr(
+        "ursa.cli.runtime.validate_model_provider",
+        MagicMock(side_effect=[None, ValueError("no key for small-model")]),
+    )
+
+    with pytest.raises(ValueError, match="no key for small-model"):
+        HITL(_config(workspace=tmp_path))
+
+
+def test_setup_retarget_follows_provider_rename_for_tiers():
+    from ursa.cli.setup.config import replace_inference_providers
+
+    config = _config(
+        models={
+            "fast": {"model": "openai:small-model", "inference_provider": "gw"}
+        }
+    )
+    providers = {"gw2": config.inference_providers["gw"]}
+    updated = replace_inference_providers(
+        config, providers, renamed={"gw": "gw2"}
+    )
+
+    assert updated.models["fast"].inference_provider == "gw2"
+    assert updated.llm_model.inference_provider == "gw2"
