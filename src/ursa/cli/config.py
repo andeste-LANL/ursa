@@ -483,6 +483,88 @@ class ChatModelConfig(ModelConfig):
         return self._parse_model_and_provider(_BUILTIN_PROVIDERS)
 
 
+STANDARD_TIER = "standard"
+"""Reserved tier name; always the default ``llm_model``."""
+
+_TIER_INHERITED_FIELDS = (
+    "model_provider",
+    "inference_provider",
+    "base_url",
+    "api_key",
+    "ssl_verify",
+)
+"""Endpoint and credential fields a tier takes from ``llm_model``.
+
+Everything else (``profile``, ``extra_body``, ``reasoning_effort`` ...) is
+specific to the main model and could break a different one, so a tier only
+gets it by setting it.
+"""
+
+
+class TierConfig(BaseModel):
+    """A sparse, named model entry that inherits its endpoint from llm_model.
+
+    Every field is optional. Unset endpoint and credential fields come from
+    the ``llm_model`` (see `ursa.cli.config.resolve_tiers`); other
+    fields are used as given. Setting a field to ``null`` opts out of
+    inheriting it.
+    """
+
+    model_config = ConfigDict(extra="allow")
+
+    model: str | None = None
+    model_provider: Annotated[
+        str | None, AfterValidator(_strip_blank_optional_strings)
+    ] = None
+    base_url: Annotated[
+        str | None, AfterValidator(_strip_blank_optional_strings)
+    ] = None
+    api_key: APIKey | None = None
+    inference_provider: Annotated[
+        str | None, AfterValidator(_strip_blank_optional_strings)
+    ] = None
+    ssl_verify: bool = True
+    max_completion_tokens: int | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _normalize_input(cls, data):
+        data = _migrate_api_key_env(data)
+        if (
+            isinstance(data, dict)
+            and data.get("base_url") is not None
+            and data.get("inference_provider") is not None
+        ):
+            raise ValueError(
+                "base_url and inference_provider cannot both be configured"
+            )
+        return data
+
+    def model_merge(self, other: Self | dict[str, Any]) -> Self:
+        """Merge a higher-priority layer, keeping endpoint exclusivity.
+
+        The higher layer's endpoint choice wins whole: a `base_url` replaces a
+        lower layer's `inference_provider` (and the reverse) instead of
+        leaving both set.
+        """
+        candidate = (
+            other
+            if isinstance(other, TierConfig)
+            else type(self).model_validate(other)
+        )
+        updates = _sparse_model_values(candidate)
+        merged = _sparse_model_values(self)
+        if updates.get("base_url") is not None:
+            merged.pop("inference_provider", None)
+        elif updates.get("inference_provider") is not None:
+            merged.pop("base_url", None)
+        merged.update(updates)
+        return type(self).model_validate(merged)
+
+    def editable_values(self) -> dict[str, Any]:
+        return _editable_values(self)
+
+
 class EmbModelConfig(ModelConfig):
     """Configuration for instantiating an embeddings model"""
 
@@ -584,6 +666,12 @@ class UrsaConfig(BaseModel):
     )
     """Default LLM"""
 
+    models: dict[str, TierConfig] = Field(default_factory=dict)
+    """Named model tiers (e.g. deep, fast). ``standard`` is ``llm_model``."""
+
+    roles: dict[str, str] = Field(default_factory=dict)
+    """Role -> tier name. A role without an entry uses ``llm_model``."""
+
     emb_model: EmbModelConfig | None = None
     """Default Embedding model"""
 
@@ -652,7 +740,40 @@ class UrsaConfig(BaseModel):
                     f"{field_name} references unknown inference_provider "
                     f"'{model.inference_provider}'"
                 )
+        # Names only: tiers are derived from the unresolved llm_model in
+        # resolve_tiers(), because merging here would run on every assignment
+        # (validate_assignment=True), including the resolved llm_model that
+        # `/model` stores.
+        for tier_name, tier in self.models.items():
+            if tier_name == STANDARD_TIER:
+                raise ValueError(
+                    f"'{STANDARD_TIER}' is reserved for llm_model; "
+                    "configure llm_model instead of models.standard"
+                )
+            if (
+                tier.inference_provider is not None
+                and tier.inference_provider not in self.inference_providers
+            ):
+                raise ValueError(
+                    f"models.{tier_name} references unknown "
+                    f"inference_provider '{tier.inference_provider}'"
+                )
+        for role, tier_name in self.roles.items():
+            if tier_name != STANDARD_TIER and tier_name not in self.models:
+                raise ValueError(
+                    f"roles.{role} references unknown tier '{tier_name}'. "
+                    f"Known tiers: {', '.join([STANDARD_TIER, *self.models])}"
+                )
         return self
+
+    def resolve_tiers(self) -> dict[str, ChatModelConfig]:
+        """Concrete chat model config for each tier named by ``roles``.
+
+        Built from the sparse llm_model so that a tier without its own
+        endpoint follows the main model, and so that resolving twice (the CLI
+        and `HITL` both resolve) gives the same answer.
+        """
+        return resolve_tiers(self)
 
     @classmethod
     def from_file(cls, path: Path):
@@ -962,6 +1083,58 @@ def deep_interp_env(x: dict[str, Any] | str | Any):
         return x
 
 
+def resolve_tiers(
+    config: UrsaConfig, main: ChatModelConfig | None = None
+) -> dict[str, ChatModelConfig]:
+    """Derive a concrete `ChatModelConfig` for each configured tier.
+
+    A tier takes only endpoint and credential fields (`_TIER_INHERITED_FIELDS`)
+    from ``main`` (default ``config.llm_model``); the tier's own values win, and
+    an explicit ``null`` opts out of inheriting that field. Works on a resolved
+    or an unresolved ``main``: a main model that names an inference provider
+    passes on the provider, not the base URL it was resolved to. The result is
+    never stored in ``config.models``.
+    """
+    from langchain.chat_models.base import _BUILTIN_PROVIDERS
+
+    main = config.llm_model if main is None else main
+    main_values = {
+        name: value
+        for name, value in _sparse_model_values(main).items()
+        if name in _TIER_INHERITED_FIELDS
+    }
+    if main_values.get("inference_provider") is not None:
+        main_values.pop("base_url", None)
+
+    tiers: dict[str, ChatModelConfig] = {}
+    for name, tier in config.models.items():
+        own = _sparse_model_values(tier)
+        if own.get("model") is None:
+            raise ValueError(f"models.{name} must set 'model'")
+        values = deepcopy(main_values)
+        if own.get("base_url") is not None:
+            values.pop("inference_provider", None)
+            values.pop("base_url", None)
+        elif own.get("inference_provider") is not None:
+            values.pop("base_url", None)
+        if (
+            "model_provider" not in own
+            and ":" in own["model"]
+            and own["model"].split(":", maxsplit=1)[0] in _BUILTIN_PROVIDERS
+        ):
+            # "provider:model" names its own provider; don't override it.
+            values.pop("model_provider", None)
+        values.update(own)
+        try:
+            model = ChatModelConfig.model_validate(values)
+            model = model.resolve_inference_provider(config.inference_providers)
+            enforce_group_base_url_policy(model.base_url, config.group)
+        except ValueError as exc:
+            raise ValueError(f"models.{name}: {exc}") from exc
+        tiers[name] = model
+    return tiers
+
+
 def resolve_ursa_config(config: UrsaConfig) -> UrsaConfig:
     """Resolve and group-policy-check config after validation and merging."""
     # Copy public fields independently while retaining the same private
@@ -989,6 +1162,10 @@ def resolve_ursa_config(config: UrsaConfig) -> UrsaConfig:
         model = model.resolve_inference_provider(resolved.inference_providers)
         enforce_group_base_url_policy(model.base_url, resolved.group)
         setattr(resolved, field_name, model)
+
+    # Fail at load time on a tier that cannot be built; the concrete configs
+    # are derived again by whoever builds the models.
+    resolve_tiers(resolved)
 
     if str(resolved.workspace) == "tmp":
         if resolved._temp_workspace is not None:
