@@ -25,6 +25,7 @@ from pydantic import (
     model_validator,
 )
 
+from ursa.roles import AgentRoleConfig, available_roles, check_role_name
 from ursa.security import enforce_group_base_url_policy
 from ursa.util.crossplatform import system_config_path, user_config_paths
 from ursa.util.fileio import atomic_write_text
@@ -672,6 +673,12 @@ class UrsaConfig(BaseModel):
     roles: dict[str, str] = Field(default_factory=dict)
     """Role -> tier name. A role without an entry uses ``llm_model``."""
 
+    agent_roles: dict[str, AgentRoleConfig] = Field(default_factory=dict)
+    """Roles the chat agent can delegate to; replace built-ins of that name."""
+
+    delegates: list[str] = Field(default_factory=list)
+    """Names of the roles (built-in or ``agent_roles``) ChatAgent may use."""
+
     emb_model: EmbModelConfig | None = None
     """Default Embedding model"""
 
@@ -757,6 +764,20 @@ class UrsaConfig(BaseModel):
                 raise ValueError(
                     f"models.{tier_name} references unknown "
                     f"inference_provider '{tier.inference_provider}'"
+                )
+        for name in self.agent_roles:
+            try:
+                check_role_name(name)
+            except ValueError as exc:
+                raise ValueError(f"agent_roles.{name}: {exc}") from exc
+        known_roles = available_roles(self.agent_roles)
+        if len(set(self.delegates)) != len(self.delegates):
+            raise ValueError("delegates contains duplicates")
+        for name in self.delegates:
+            if name not in known_roles:
+                raise ValueError(
+                    f"delegates names unknown role '{name}'. "
+                    f"Known roles: {', '.join(known_roles)}"
                 )
         for role, tier_name in self.roles.items():
             if tier_name != STANDARD_TIER and tier_name not in self.models:
@@ -1166,6 +1187,16 @@ def resolve_ursa_config(config: UrsaConfig) -> UrsaConfig:
     # Fail at load time on a tier that cannot be built; the concrete configs
     # are derived again by whoever builds the models.
     resolve_tiers(resolved)
+
+    known_roles = available_roles(resolved.agent_roles)
+    for role in resolved.roles:
+        if role != "safety" and role not in known_roles:
+            logger.warning(
+                "roles.%s does not match any known role (safety, %s); "
+                "it has no effect",
+                role,
+                ", ".join(known_roles),
+            )
 
     if str(resolved.workspace) == "tmp":
         if resolved._temp_workspace is not None:

@@ -387,30 +387,50 @@ def check_llm_models(context: DoctorContext) -> CheckResult:
 
 
 def check_role_models(context: DoctorContext) -> CheckResult:
-    """Probe each non-standard tier a role uses, for structured output."""
+    """Probe each non-standard tier a role uses.
+
+    A tier used by a delegated role must call tools; a tier used by any other
+    role (the command safety check) must return structured output.
+    """
     if context.config is None:
         return _unavailable("Role models")
     config = context.config
+    delegated = set(config.delegates)
     tier_roles: dict[str, list[str]] = {}
     for role, tier in config.roles.items():
         if tier != STANDARD_TIER:
             tier_roles.setdefault(tier, []).append(role)
     tiers = resolve_tiers(config)
-    return CheckResult.group(
-        "Role models",
-        [
+    capabilities = {
+        "tool": ("Tool calling", "tool"),
+        "structured": ("Structured output", "structured"),
+    }
+    checks = []
+    for tier, roles in tier_roles.items():
+        needed = []
+        if any(role in delegated for role in roles):
+            needed.append("tool")
+        if any(role not in delegated for role in roles):
+            needed.append("structured")
+        checks.append(
             _check_model(
                 context,
                 f"{tier} ({', '.join(roles)})",
                 tiers[tier],
                 (
                     ("Chat invocation", probe_chat_config, ("chat",)),
-                    ("Structured output", probe_chat_config, ("structured",)),
+                    *(
+                        (
+                            capabilities[kind][0],
+                            probe_chat_config,
+                            (capabilities[kind][1],),
+                        )
+                        for kind in needed
+                    ),
                 ),
             )
-            for tier, roles in tier_roles.items()
-        ],
-    )
+        )
+    return CheckResult.group("Role models", checks)
 
 
 def check_embedding_models(context: DoctorContext) -> CheckResult:

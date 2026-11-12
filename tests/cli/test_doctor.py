@@ -215,3 +215,36 @@ def test_report_probes_tiers_used_by_roles(monkeypatch):
 
     assert "Role models" in [item.name for item in report.checks]
     assert "fast-test" in probed
+
+
+def test_delegated_tiers_are_probed_for_tool_calling(monkeypatch):
+    config = UrsaConfig.model_validate({
+        "inference_providers": {"company": {}},
+        "llm_model": {
+            "model": "chat-test",
+            "model_provider": "openai",
+            "inference_provider": "company",
+        },
+        "models": {
+            "fast": {"model": "fast-test"},
+            "deep": {"model": "deep-test"},
+        },
+        "roles": {"safety": "fast", "derivation": "deep"},
+        "delegates": ["derivation"],
+    })
+    probed = []
+
+    def fake_probe(model_config, capability, *_args, **_kwargs):
+        probed.append((model_config.model, capability))
+        return "ok"
+
+    monkeypatch.setattr(doctor_mod, "probe_chat_config", fake_probe)
+    monkeypatch.setattr(
+        doctor_mod, "run_probe_with_deadline", lambda fn, *a, **k: fn(*a, **k)
+    )
+    doctor_mod.build_report(config)
+
+    assert ("deep-test", "tool") in probed
+    assert ("deep-test", "structured") not in probed
+    assert ("fast-test", "structured") in probed
+    assert ("fast-test", "tool") not in probed

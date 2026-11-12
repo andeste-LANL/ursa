@@ -286,6 +286,9 @@ class HITL:
             }
             if agent_name in {"chat", "execute", "deep_review", "dsi"}:
                 config["rag_tools"] = self.config.rag_tools
+            if agent_name == "chat" and self.config.delegates:
+                config["delegates"] = list(self.config.delegates)
+                config["agent_roles"] = dict(self.config.agent_roles)
             self.agents[agent_name] = AgentHITL(
                 agent_class=agent_class_name,
                 config=config,

@@ -267,3 +267,74 @@ def test_setup_retarget_follows_provider_rename_for_tiers():
 
     assert updated.models["fast"].inference_provider == "gw2"
     assert updated.llm_model.inference_provider == "gw2"
+
+
+_ROLE = {"description": "d", "prompt": "p", "tools": ["read_file"]}
+
+
+def test_agent_roles_and_delegates_validate():
+    config = _config(
+        agent_roles={"scribe": _ROLE},
+        delegates=["scribe", "derivation"],
+    )
+    assert config.delegates == ["scribe", "derivation"]
+    assert config.agent_roles["scribe"].max_turns == 40
+
+
+@pytest.mark.parametrize(
+    "overrides, message",
+    [
+        ({"delegates": ["ghost"]}, "unknown role 'ghost'"),
+        ({"delegates": ["derivation", "derivation"]}, "duplicates"),
+        ({"agent_roles": {"safety": _ROLE}}, "reserved"),
+        ({"agent_roles": {"delegate": _ROLE}}, "reserved"),
+        ({"agent_roles": {"Bad Name": _ROLE}}, "invalid role name"),
+        ({"agent_roles": {"x": _ROLE | {"tools": ["delegate"]}}}, "nesting"),
+        ({"agent_roles": {"x": _ROLE | {"max_turns": 0}}}, "max_turns"),
+        (
+            {"agent_roles": {"x": {"prompt": "p", "tools": ["a"]}}},
+            "description",
+        ),
+    ],
+)
+def test_bad_agent_roles_are_rejected(overrides, message):
+    with pytest.raises(ValidationError, match=message):
+        _config(**overrides)
+
+
+def test_unknown_role_in_roles_warns_once_on_resolve(caplog):
+    config = _config(roles={"safety": "fast", "derivaton": "fast"})
+    with caplog.at_level("WARNING", logger="ursa.cli.config"):
+        resolve_ursa_config(config)
+
+    warnings = [r.getMessage() for r in caplog.records]
+    assert any("roles.derivaton" in w for w in warnings)
+    assert not any("roles.safety" in w for w in warnings)
+
+
+def test_user_defined_role_name_is_known_to_roles(caplog):
+    config = _config(agent_roles={"scribe": _ROLE}, roles={"scribe": "fast"})
+    with caplog.at_level("WARNING", logger="ursa.cli.config"):
+        resolve_ursa_config(config)
+    assert not caplog.records
+
+
+async def test_hitl_passes_delegates_to_chat_agent_only_when_set(
+    tmp_path, built_models
+):
+    plain = HITL(UrsaConfig(workspace=tmp_path))
+    enabled = HITL(
+        UrsaConfig(
+            workspace=tmp_path,
+            agent_roles={"scribe": _ROLE},
+            delegates=["scribe"],
+        )
+    )
+    try:
+        assert "delegates" not in plain.agents["chat"].config
+        assert enabled.agents["chat"].config["delegates"] == ["scribe"]
+        assert "scribe" in enabled.agents["chat"].config["agent_roles"]
+        assert "delegates" not in enabled.agents["execute"].config
+    finally:
+        await plain.aclose()
+        await enabled.aclose()

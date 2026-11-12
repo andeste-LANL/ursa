@@ -1,4 +1,5 @@
-from typing import Annotated, Literal, NotRequired, TypedDict
+from collections.abc import Mapping, Sequence
+from typing import Annotated, Any, Literal, NotRequired, TypedDict
 
 from langchain.chat_models import BaseChatModel
 from langchain_core.messages import HumanMessage, SystemMessage
@@ -7,7 +8,9 @@ from langgraph.graph.message import add_messages
 from langgraph.runtime import Runtime
 
 from ursa.agents.base import AgentContext, AgentWithTools, BaseAgent
+from ursa.agents.delegation import build_delegate_tool
 from ursa.prompt_library.chatter_prompts import get_chatter_system_prompt
+from ursa.roles import AgentRoleConfig, available_roles
 from ursa.tools import (
     download_file_tool,
     edit_code,
@@ -96,7 +99,12 @@ def should_continue(state: ChatState) -> Literal["finish", "continue"]:
 
 
 class ChatAgent(AgentWithTools, BasicChatAgent):
-    """Chat Agent"""
+    """Chat Agent
+
+    ``delegates`` names roles (built-in, or defined in ``agent_roles``) that
+    the agent may hand a bounded job to through the ``delegate`` tool. With no
+    delegates the tool does not exist.
+    """
 
     state_type = ChatState
 
@@ -104,8 +112,12 @@ class ChatAgent(AgentWithTools, BasicChatAgent):
         self,
         llm: BaseChatModel,
         use_web: bool = False,
+        delegates: Sequence[str] | None = None,
+        agent_roles: Mapping[str, AgentRoleConfig | dict[str, Any]]
+        | None = None,
         **kwargs,
     ):
+        self._plain_llm: BaseChatModel | None = None
         default_tools = [
             run_command,
             write_code,
@@ -130,11 +142,32 @@ class ChatAgent(AgentWithTools, BasicChatAgent):
                 run_osti_search,
                 run_arxiv_search,
             ])
+        if delegates:
+            roles = available_roles({
+                name: AgentRoleConfig.model_validate(role)
+                for name, role in (agent_roles or {}).items()
+            })
+            unknown = [name for name in delegates if name not in roles]
+            if unknown:
+                raise ValueError(
+                    f"Unknown delegate roles: {', '.join(unknown)}. "
+                    f"Known roles: {', '.join(roles)}"
+                )
+            default_tools.append(
+                build_delegate_tool(
+                    self,
+                    {name: roles[name] for name in delegates},
+                    lambda: self._plain_llm or self.llm,
+                )
+            )
         super().__init__(llm=llm, tools=default_tools, **kwargs)
 
     def _build_graph(self):
+        # Delegated runs bind their own tools to the model without ours.
+        if self._plain_llm is None:
+            self._plain_llm = self.llm
         # Bind tools to llm and context summarizer
-        self.llm = self.llm.bind_tools(self.tools.values())
+        self.llm = self._plain_llm.bind_tools(self.tools.values())
 
         self.add_node(self._response_node, "respond")
         self.add_node(self.tool_node, "tool_node")
