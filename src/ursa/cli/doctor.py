@@ -19,7 +19,7 @@ from rich.console import Console
 from rich.text import Text
 from yaml import YAMLError
 
-from ursa.cli.config import UrsaConfig
+from ursa.cli.config import STANDARD_TIER, UrsaConfig, resolve_tiers
 from ursa.util.health import (
     PROBE_TIMEOUT_SECONDS,
     probe_chat_config,
@@ -386,6 +386,33 @@ def check_llm_models(context: DoctorContext) -> CheckResult:
     )
 
 
+def check_role_models(context: DoctorContext) -> CheckResult:
+    """Probe each non-standard tier a role uses, for structured output."""
+    if context.config is None:
+        return _unavailable("Role models")
+    config = context.config
+    tier_roles: dict[str, list[str]] = {}
+    for role, tier in config.roles.items():
+        if tier != STANDARD_TIER:
+            tier_roles.setdefault(tier, []).append(role)
+    tiers = resolve_tiers(config)
+    return CheckResult.group(
+        "Role models",
+        [
+            _check_model(
+                context,
+                f"{tier} ({', '.join(roles)})",
+                tiers[tier],
+                (
+                    ("Chat invocation", probe_chat_config, ("chat",)),
+                    ("Structured output", probe_chat_config, ("structured",)),
+                ),
+            )
+            for tier, roles in tier_roles.items()
+        ],
+    )
+
+
 def check_embedding_models(context: DoctorContext) -> CheckResult:
     if context.config is None:
         return _unavailable("Embedding model")
@@ -424,13 +451,18 @@ def build_report(
 ) -> CheckResult:
     context = DoctorContext(config, config_error)
     results = []
-    for check in (
+    checks = [
         check_configuration,
         check_inference_providers,
         check_llm_models,
         check_embedding_models,
         check_mcp_servers,
+    ]
+    if config is not None and any(
+        tier != STANDARD_TIER for tier in config.roles.values()
     ):
+        checks.insert(3, check_role_models)
+    for check in checks:
         try:
             result = check(context)
         except _FAILURES as exc:

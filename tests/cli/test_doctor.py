@@ -188,3 +188,30 @@ def test_invalid_literal_secret_is_not_echoed(monkeypatch, tmp_path, capsys):
     output = capsys.readouterr().out
     assert "LEAKME" not in output
     assert json.loads(output)["status"] == "error"
+
+
+def test_report_probes_tiers_used_by_roles(monkeypatch):
+    config = UrsaConfig.model_validate({
+        "inference_providers": {"company": {}},
+        "llm_model": {
+            "model": "chat-test",
+            "model_provider": "openai",
+            "inference_provider": "company",
+        },
+        "models": {"fast": {"model": "fast-test"}},
+        "roles": {"safety": "fast"},
+    })
+    probed = []
+
+    def fake_probe(_config, *args, **_kwargs):
+        probed.append(_config.model)
+        return "ok"
+
+    monkeypatch.setattr(doctor_mod, "probe_chat_config", fake_probe)
+    monkeypatch.setattr(
+        doctor_mod, "run_probe_with_deadline", lambda fn, *a, **k: fn(*a, **k)
+    )
+    report = doctor_mod.build_report(config)
+
+    assert "Role models" in [item.name for item in report.checks]
+    assert "fast-test" in probed

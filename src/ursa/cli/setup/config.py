@@ -282,11 +282,22 @@ def replace_inference_providers(
             update={"inference_provider": target} if current else {}, deep=True
         )
 
+    def retarget_tier(tier):
+        current = tier.inference_provider
+        if current is None:
+            return tier
+        target = rename_map.get(current, current)
+        target = target if target in replacements else fallback
+        return tier.model_copy(update={"inference_provider": target}, deep=True)
+
     return _replace_config(
         config,
         inference_providers=replacements,
         llm_model=retarget(config.llm_model),
         emb_model=retarget(config.emb_model),
+        models={
+            name: retarget_tier(tier) for name, tier in config.models.items()
+        },
     )
 
 
