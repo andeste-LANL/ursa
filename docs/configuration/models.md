@@ -129,6 +129,46 @@ emb_model:
 A value set directly on a model overrides the provider value. Set a nullable
 model field to `null` to clear an inherited value.
 
+## Use a faster model for the command safety check
+
+Every `run_command` call is checked by a model before it runs, which makes
+the check a large share of all model calls in a long session. Define a named
+tier and assign the `safety` role to it to run the check on a cheaper, faster
+model:
+
+```yaml
+llm_model:
+  model: openai:my-main-model
+  inference_provider: company
+  reasoning_effort: high
+models:
+  fast:
+    # Leaving out reasoning_effort usually makes a small model answer the
+    # safety check faster. Measure it on your own endpoint.
+    model: openai:my-small-model
+roles:
+  safety: fast
+```
+
+- A tier takes only the endpoint and credentials (`inference_provider`,
+  `base_url`, `api_key`, `ssl_verify`, `model_provider`) from `llm_model`.
+  Anything else, such as `reasoning_effort`, `profile` or `extra_body`, must
+  be set on the tier. Set a field to `null` on the tier to stop inheriting it.
+- `standard` is reserved for `llm_model`. `roles: {safety: standard}` is
+  allowed and means the main model.
+- A role that names an unknown tier is an error. An unknown role name only
+  logs a warning.
+- Tiers are built at startup, so a missing key or unreachable model fails
+  immediately. When you switch models with `/model`, tiers follow the new
+  endpoint. If a tier cannot be rebuilt, the switch still succeeds and the
+  role falls back to the main model.
+- If the tier's model errors on a check, URSA retries once on the main model
+  before blocking the command. With the sandbox disabled (`URSA_SBX=0`), the
+  check always uses the main model.
+- `ursa self doctor` probes each tier a role uses.
+
+The web dashboard does not support tiers yet and ignores `models` and `roles`.
+
 ## Temporary CLI overrides
 
 Configuration files are preferable for reusable endpoint settings, but you can

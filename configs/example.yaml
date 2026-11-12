@@ -16,6 +16,16 @@ llm_model:
   model: openai:gpt-5.2
   max_completion_tokens: 10000
   inference_provider: openai_public
+# Optional named tiers. A tier inherits only the endpoint and credentials
+# (inference_provider, base_url, api_key, ssl_verify) from llm_model, so set
+# its own model and options. `standard` is llm_model and cannot be redefined.
+# models:
+#   fast:
+#     model: openai:gpt-5-nano
+# Roles pick the tier a task runs on; only `safety` (the run_command safety
+# check) is supported today. A role with no entry uses llm_model.
+# roles:
+#   safety: fast
 emb_model:
   # Embedding options also depend on the provider:
   # https://reference.langchain.com/python/langchain/embeddings/#langchain.embeddings.init_embeddings
