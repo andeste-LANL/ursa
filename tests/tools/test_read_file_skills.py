@@ -1,0 +1,95 @@
+from pathlib import Path
+
+import pytest
+from langchain.chat_models import BaseChatModel
+
+from tests.tools.utils import invoke_with_parent_run, make_runtime
+from ursa.skills import create_skill_catalog, skill_directories
+from ursa.tools.read_file_tool import read_file
+
+
+def _skill(root: Path, name: str, body: str = "body") -> Path:
+    folder = root / name
+    folder.mkdir(parents=True)
+    (folder / "SKILL.md").write_text(
+        f"---\nname: {name}\ndescription: A test skill.\n---\n{body}\n"
+    )
+    return folder
+
+
+def _read(workspace: Path, target: Path, llm: BaseChatModel) -> str:
+    return invoke_with_parent_run(
+        lambda config: read_file.func(
+            filename=str(target),
+            runtime=make_runtime(workspace, llm=llm, config=config),
+        )
+    )
+
+
+@pytest.fixture
+def workspace(tmp_path, monkeypatch):
+    monkeypatch.delenv("URSA_ALLOW_UNSAFE_READS", raising=False)
+    monkeypatch.delenv("URSA_SKILLS_PATH", raising=False)
+    work = tmp_path / "workspace"
+    work.mkdir()
+    monkeypatch.chdir(work)
+    return work
+
+
+def test_skills_path_accepts_several_directories(
+    workspace, tmp_path, monkeypatch, chat_model
+):
+    one = _skill(tmp_path / "one", "alpha")
+    two = _skill(tmp_path / "two", "beta")
+    monkeypatch.setenv(
+        "URSA_SKILLS_PATH", f"{tmp_path / 'one'}:{tmp_path / 'two'}"
+    )
+    assert "body" in _read(workspace, one / "SKILL.md", chat_model)
+    assert "body" in _read(workspace, two / "SKILL.md", chat_model)
+
+
+def test_project_skills_directory_is_readable(workspace, chat_model):
+    skill = _skill(workspace / ".ursa" / "skills", "local")
+    # Not inside the workspace via its own resolved path check: the project
+    # directory is the workspace here, so also check the catalog sees it.
+    assert "local" in create_skill_catalog(skill_directories())
+    assert "body" in _read(workspace, skill / "SKILL.md", chat_model)
+
+
+def test_symlinked_skill_does_not_expose_its_siblings(
+    workspace, tmp_path, monkeypatch, chat_model
+):
+    elsewhere = tmp_path / "elsewhere"
+    real = _skill(elsewhere, "linked")
+    (elsewhere / "secret.txt").write_text("secret")
+    skills = tmp_path / "skills"
+    skills.mkdir()
+    try:
+        (skills / "linked").symlink_to(real, target_is_directory=True)
+    except OSError:
+        pytest.skip("Symlink creation is unavailable")
+    monkeypatch.setenv("URSA_SKILLS_PATH", str(skills))
+
+    result = _read(workspace, elsewhere / "secret.txt", chat_model)
+    assert "resolves outside workspace directory" in result
+
+
+def test_unrelated_path_is_still_rejected(
+    workspace, tmp_path, monkeypatch, chat_model
+):
+    _skill(tmp_path / "skills", "alpha")
+    (tmp_path / "other.txt").write_text("nope")
+    monkeypatch.setenv("URSA_SKILLS_PATH", str(tmp_path / "skills"))
+    assert "resolves outside" in _read(
+        workspace, tmp_path / "other.txt", chat_model
+    )
+
+
+def test_symlink_cycle_terminates(workspace, tmp_path):
+    skills = tmp_path / "skills"
+    _skill(skills, "alpha")
+    try:
+        (skills / "alpha" / "loop").symlink_to(skills, target_is_directory=True)
+    except OSError:
+        pytest.skip("Symlink creation is unavailable")
+    assert list(create_skill_catalog([skills])) == ["alpha"]
