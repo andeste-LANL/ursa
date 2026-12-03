@@ -198,6 +198,23 @@ ursa auth login --config symposium.yaml
 The environment-level `llm` is still required when you construct the symposium.
 Any member without a `model:` block inherits that default model.
 
+### A stronger model as verifier
+
+To run a cheap model for the work and a stronger one on another endpoint to
+check important results, define the stronger model as a
+[tier](../configuration/models.md#a-tier-on-a-different-endpoint-or-key) and
+name it in one member:
+
+```yaml
+members:
+  - name: worker
+    agent: ExecutionAgent        # the environment's own (cheap) llm
+  - name: verifier
+    role: Re-derives key results independently and flags errors
+    agent: ChatAgent
+    model: deep
+```
+
 ## Nested teams as symposium members
 
 A symposium member can itself be an `AgentTeamEnvironment`. This is useful when

@@ -133,6 +133,43 @@ print(result["final"])
     launch, monitor, and cancel a team or symposium without a Python wrapper. A
     separate `ursa environments ...` CLI is not currently provided.
 
+## Model tiers
+
+When your URSA config defines [model tiers](../configuration/models.md), a
+member's `model` can be a tier name instead of a full block. `standard` means
+the environment's own `llm`.
+
+```yaml
+members:
+  - name: drafter
+    agent: ChatAgent
+    model: fast
+  - name: checker
+    agent: ChatAgent
+    model: deep      # may live on another inference provider and key
+```
+
+Every `BaseAgent` member, including members of nested environments, also
+receives the models of the `roles`, so a `safety: fast` role runs each
+member's command safety check on the fast tier, whatever model the member
+itself uses. A member whose `config` sets `role_llms` keeps its own. In
+Python, pass the tiers to the environment:
+
+```python
+from ursa.util.tiers import tier_models_from
+
+tiers = tier_models_from(config)   # None when no tiers are defined
+team = AgentTeamEnvironment(llm=llm, config=team_config, tiers=tiers)
+```
+
+Tiers are built the first time a member needs them. An unknown tier name, or
+a tier name with no tiers configured, fails when the environment is built.
+The [dashboard](../configuration/models.md#tiers-in-the-dashboard) builds the
+tiers for you.
+
+The `delegate` tool belongs to the chat agent only and is not added to
+environment members.
+
 ## YAML as the collaboration plan
 
 A YAML environment file describes the people in the room. For example, an agent

@@ -170,7 +170,60 @@ roles:
 - Roles other than `safety` choose the model of a
   [delegated role](../agents/delegation.md).
 
-The web dashboard does not support tiers yet and ignores `models` and `roles`.
+### A tier on a different endpoint or key
+
+A tier can use another inference provider, so a cheap base model and an
+expensive checker can sit on different accounts or hosts:
+
+```yaml
+inference_providers:
+  base_host:
+    base_url: https://gateway.example/v1
+    api_key: {keyring: true}
+  checker_host:
+    base_url: https://other-gateway.example/v1
+    api_key: {keyring: true}
+llm_model:
+  model: openai:cheap-large-model
+  inference_provider: base_host
+models:
+  deep:
+    model: openai:my-strongest-model
+    inference_provider: checker_host
+    reasoning_effort: high
+roles:
+  derivation: deep
+  technical-reviewer: deep
+```
+
+- A tier that sets its own `inference_provider` or `base_url` and no `api_key`
+  does not inherit the main model's key. It uses its provider's key, or no key
+  for a bare `base_url`. URSA never sends the main model's key to another
+  endpoint on its own.
+- A tier that sets neither follows the main model's endpoint and key.
+- `ursa self doctor` probes each tier with its own key.
+
+### Tiers in environments
+
+Members of an [agent team](../environments/agent-teams.md),
+[symposium](../environments/agent-symposia.md) or Elo environment can name a
+tier as their `model`, and every agent in the environment gets the `roles`
+models, for example the `safety` check. See
+[Model tiers in environments](../environments/index.md#model-tiers).
+
+### Tiers in the dashboard
+
+The dashboard reads `models` and `roles` from the URSA config file and shows
+them, read-only, under **Settings → LLM**. Edit the config file to change
+them. They apply to **Environment Runs**: members may name a tier, and the
+`roles` apply to each member agent. Chat and workflow sessions in the
+dashboard still use the single model from the settings, and the dashboard
+ignores `delegates` and `agent_roles`.
+
+A run resolves the credentials of only the tiers it uses, with the same
+sources as the main model (`environment`, `keyring`, `stored`). A missing key
+fails the launch with a message naming the tier. Keys reach the run's worker
+process over stdin, never through its files or command line.
 
 ## Temporary CLI overrides
 

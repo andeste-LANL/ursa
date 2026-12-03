@@ -86,4 +86,6 @@ its tools.
 `ursa self doctor` checks that each tier used by a delegated role can call
 tools.
 
-The web dashboard ignores `agent_roles` and `delegates`.
+The web dashboard ignores `agent_roles` and `delegates`, and so do environment
+members. Environment members do use the model of each role, such as `safety`;
+see [Model tiers in environments](../environments/index.md#model-tiers).

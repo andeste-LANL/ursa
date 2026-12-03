@@ -216,6 +216,10 @@ ursa auth login openai
 This is optional for teams, but it can be a good way to match model cost,
 latency, and capability to each member's role.
 
+If your URSA config defines [model tiers](../configuration/models.md), a
+member can instead set `model: fast` (or any tier name). See
+[Model tiers in environments](index.md#model-tiers).
+
 ## Saving a team configuration
 
 You can persist a team config with `save_team_config(...)`:
