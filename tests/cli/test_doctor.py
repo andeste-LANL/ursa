@@ -248,3 +248,44 @@ def test_delegated_tiers_are_probed_for_tool_calling(monkeypatch):
     assert ("deep-test", "structured") not in probed
     assert ("fast-test", "structured") in probed
     assert ("fast-test", "tool") not in probed
+
+
+def test_tier_on_another_provider_is_probed_with_its_own_key(monkeypatch):
+    monkeypatch.setenv("MAIN_KEY", "main-secret")
+    monkeypatch.setenv("OTHER_KEY", "other-secret")
+    config = UrsaConfig.model_validate({
+        "inference_providers": {
+            "main": {
+                "base_url": "https://a.example/v1",
+                "api_key": {"env": "MAIN_KEY"},
+            },
+            "other": {
+                "base_url": "https://b.example/v1",
+                "api_key": {"env": "OTHER_KEY"},
+            },
+        },
+        "llm_model": {
+            "model": "chat-test",
+            "model_provider": "openai",
+            "inference_provider": "main",
+        },
+        "models": {
+            "deep": {"model": "deep-test", "inference_provider": "other"}
+        },
+        "roles": {"safety": "deep"},
+    }).resolve()
+    seen = {}
+
+    def fake_probe(model_config, *_args, **_kwargs):
+        key = model_config.api_key
+        seen[model_config.model] = (
+            model_config.base_url,
+            key.get_secret_value() if hasattr(key, "get_secret_value") else key,
+        )
+        return "ok"
+
+    monkeypatch.setattr(doctor_mod, "probe_chat_config", fake_probe)
+    doctor_mod.build_report(config)
+
+    assert seen["chat-test"] == ("https://a.example/v1", "main-secret")
+    assert seen["deep-test"] == ("https://b.example/v1", "other-secret")

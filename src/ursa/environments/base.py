@@ -8,8 +8,10 @@ from typing import Any, Mapping
 from langchain.chat_models import BaseChatModel
 from langchain_core.runnables import RunnableConfig
 
+from ursa.agents.base import BaseAgent
 from ursa.security import group_environments_dir, validate_group_name
 from ursa.util.agent_invocation import ainvoke_agent
+from ursa.util.tiers import TierModels
 from ursa.workflows.base_workflow import BaseWorkflow, InputLike
 
 from .config import EnvironmentMemberConfig, load_object, make_llm
@@ -38,10 +40,12 @@ class BaseEnvironment(BaseWorkflow):
         group: str = "default",
         workspace: str | Path | None = None,
         persist_members: bool = True,
+        tiers: TierModels | None = None,
         **kwargs: Any,
     ):
         super().__init__(**kwargs)
         self.llm = llm
+        self.tiers = tiers
         self.name = name
         self.group = validate_group_name(group)
         self.workspace = Path(
@@ -89,15 +93,27 @@ class BaseEnvironment(BaseWorkflow):
         environment constructors to accept BaseAgent-specific keywords.
         """
         cls = load_object(member.agent)
-        llm = make_llm(self.llm, member.model)
+        llm = make_llm(self.llm, member.model, self.tiers)
         kwargs = dict(member.config or {})
         kwargs.setdefault("workspace", workspace)
         kwargs.setdefault("group", self.group)
         if isinstance(cls, type) and issubclass(cls, BaseEnvironment):
             kwargs.setdefault("name", member.name)
             kwargs.setdefault("persist_members", self.persist_members)
-        elif self.persist_members:
-            kwargs.setdefault("agent_name", agent_name)
+            if self.tiers is not None:
+                kwargs.setdefault("tiers", self.tiers)
+        else:
+            if self.persist_members:
+                kwargs.setdefault("agent_name", agent_name)
+            # Roles such as `safety` apply to every agent, whatever its model.
+            if (
+                self.tiers is not None
+                and isinstance(cls, type)
+                and issubclass(cls, BaseAgent)
+            ):
+                role_llms = self.tiers.role_llms()
+                if role_llms:
+                    kwargs.setdefault("role_llms", role_llms)
         if kwargs.get("agent_name"):
             kwargs["thread_id"] = "ursa"
         return cls(llm=llm, **kwargs)

@@ -1139,6 +1139,14 @@ def resolve_tiers(
         elif own.get("inference_provider") is not None:
             values.pop("base_url", None)
         if (
+            own.get("base_url") is not None
+            or own.get("inference_provider") is not None
+        ) and "api_key" not in own:
+            # The main model's key belongs to the main model's endpoint. A
+            # tier on its own endpoint takes that provider's key (or none),
+            # never the main one, even when the main key was already resolved.
+            values.pop("api_key", None)
+        if (
             "model_provider" not in own
             and ":" in own["model"]
             and own["model"].split(":", maxsplit=1)[0] in _BUILTIN_PROVIDERS

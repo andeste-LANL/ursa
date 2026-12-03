@@ -102,6 +102,38 @@ def test_tier_rejects_base_url_with_inference_provider():
         })
 
 
+def test_tier_on_its_own_endpoint_does_not_inherit_the_main_key():
+    providers = {
+        "gw": {"base_url": "https://gw.example/v1", "api_key": {"env": "GW"}},
+        "other": {
+            "base_url": "https://other.example/v1",
+            "api_key": {"env": "OTHER"},
+        },
+    }
+    main = MAIN | {"api_key": {"env": "GW"}}  # explicit, as the dashboard does
+    config = _config(
+        inference_providers=providers,
+        llm_model=main,
+        models={
+            "same": {"model": "openai:a"},
+            "provider": {"model": "openai:b", "inference_provider": "other"},
+            "url": {"model": "openai:c", "base_url": "https://u.example/v1"},
+            "keyed": {
+                "model": "openai:d",
+                "inference_provider": "other",
+                "api_key": {"env": "OWN"},
+            },
+        },
+        roles={},
+    )
+    tiers = resolve_tiers(resolve_ursa_config(config))
+
+    assert tiers["same"].api_key_env == "GW"
+    assert tiers["provider"].api_key_env == "OTHER"
+    assert tiers["url"].api_key_env is None
+    assert tiers["keyed"].api_key_env == "OWN"
+
+
 def test_tier_without_model_fails_at_resolution():
     config = _config(models={"fast": {"reasoning_effort": "low"}})
 
@@ -154,6 +186,9 @@ def test_context_llm_for_falls_back_to_main():
 def _no_provider_validation(monkeypatch):
     monkeypatch.setattr(
         "ursa.cli.runtime.validate_model_provider", lambda _c, _t: None
+    )
+    monkeypatch.setattr(
+        "ursa.util.tiers.validate_model_provider", lambda _c, _t: None
     )
 
 
@@ -228,8 +263,8 @@ async def test_reconfigure_model_survives_tier_failure(
     hitl = HITL(_config(workspace=tmp_path))
     try:
         monkeypatch.setattr(
-            "ursa.cli.runtime.validate_model_provider",
-            MagicMock(side_effect=[None, ValueError("tier down")]),
+            "ursa.util.tiers.validate_model_provider",
+            MagicMock(side_effect=ValueError("tier down")),
         )
         await hitl.reconfigure_model("openai:large-model", "gw")
 
@@ -244,8 +279,8 @@ async def test_hitl_startup_fails_loudly_when_tier_cannot_be_built(
     tmp_path, built_models, monkeypatch
 ):
     monkeypatch.setattr(
-        "ursa.cli.runtime.validate_model_provider",
-        MagicMock(side_effect=[None, ValueError("no key for small-model")]),
+        "ursa.util.tiers.validate_model_provider",
+        MagicMock(side_effect=ValueError("no key for small-model")),
     )
 
     with pytest.raises(ValueError, match="no key for small-model"):

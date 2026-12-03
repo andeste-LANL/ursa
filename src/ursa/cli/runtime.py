@@ -16,11 +16,9 @@ from typing import TYPE_CHECKING, Any
 
 from ursa import agents
 from ursa.cli.config import (
-    STANDARD_TIER,
     ChatModelConfig,
     EmbModelConfig,
     UrsaConfig,
-    resolve_tiers,
     resolve_ursa_config,
 )
 from ursa.security import (
@@ -29,6 +27,7 @@ from ursa.security import (
 )
 from ursa.util.has_extra import has_extra
 from ursa.util.inference_providers import validate_model_provider
+from ursa.util.tiers import TierModels
 
 if TYPE_CHECKING:
     from langchain.chat_models import BaseChatModel
@@ -467,20 +466,7 @@ class HITL:
         endpoint when the user switches models. Raises if a tier cannot be
         built.
         """
-        tiers = resolve_tiers(self.config, main)
-        built: dict[str, BaseChatModel] = {}
-        by_tier: dict[str, BaseChatModel] = {}
-        for role, tier_name in self.config.roles.items():
-            if tier_name == STANDARD_TIER:
-                continue
-            if tier_name not in by_tier:
-                tier = tiers[tier_name]
-                validate_model_provider(tier, "chat")
-                llm = tier.init_chat_model()
-                enforce_model_group_policy(llm, self.group)
-                by_tier[tier_name] = llm
-            built[role] = by_tier[tier_name]
-        return built
+        return TierModels.from_config(self.config, main, self.group).role_llms()
 
     def _rebuild_role_llms(
         self, main: ChatModelConfig

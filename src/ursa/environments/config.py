@@ -17,6 +17,7 @@ from pydantic import (
 )
 
 from ursa.cli.config import (
+    STANDARD_TIER,
     InferenceProviderConfig,
     ModelConfig,
     deep_interp_env,
@@ -26,6 +27,7 @@ from ursa.security import (
     group_environments_dir,
     validate_group_name,
 )
+from ursa.util.tiers import TierModels
 
 
 @dataclass(frozen=True)
@@ -36,7 +38,9 @@ class EnvironmentMemberConfig:
       name: stable member name used in prompts/tool names/persistence
       role: human-readable role or specialty
       agent: Python class path or URSA agent class name, e.g. ExecutionAgent
-      model: optional ModelConfig-compatible mapping for this member
+      model: optional ModelConfig-compatible mapping for this member, or the
+        name of a model tier (``models`` in the URSA config; ``standard`` is
+        the environment's own model)
       config: kwargs passed to the agent/environment constructor
       prompt: optional extra role/system guidance included in delegated tasks
       reviewer: whether this member participates in symposium review phases
@@ -45,7 +49,7 @@ class EnvironmentMemberConfig:
     name: str
     role: str = "Team member"
     agent: str = "ExecutionAgent"
-    model: ModelConfig | None = None
+    model: ModelConfig | str | None = None
     config: dict[str, Any] = field(default_factory=dict)
     prompt: str | None = None
     reviewer: bool = True
@@ -213,7 +217,8 @@ class AgentEloConfig(BaseModel):
                 else:
                     resolved.append(member)
                     continue
-                if model is not None:
+                # A string names a model tier; it is resolved at build time.
+                if model is not None and not isinstance(model, str):
                     if not isinstance(model, ModelConfig):
                         model = ModelConfig.model_validate(model)
                     if not model._inference_provider_resolved:
@@ -419,11 +424,26 @@ def load_object(path_or_name: str) -> Any:
 
 def make_llm(
     default_llm: BaseChatModel,
-    model_config: ModelConfig | Mapping[str, Any] | None,
+    model_config: ModelConfig | Mapping[str, Any] | str | None,
+    tiers: TierModels | None = None,
 ) -> BaseChatModel:
-    """Return a member-specific model if configured, otherwise the default."""
+    """Return a member-specific model if configured, otherwise the default.
+
+    A string names a model tier. ``standard`` is the default model; any other
+    name needs ``tiers``.
+    """
     if model_config is None:
         return default_llm
+    if isinstance(model_config, str):
+        if tiers is None:
+            if model_config == STANDARD_TIER:
+                return default_llm
+            raise ValueError(
+                f"Member model '{model_config}' names a model tier, but no "
+                "tiers are configured. Define it under `models` in the URSA "
+                "config, or give the member a full `model` mapping."
+            )
+        return tiers.get(model_config) or default_llm
     if isinstance(model_config, Mapping):
         model_config = ModelConfig.model_validate(model_config)
     from ursa.util.openai_compat import with_responses_fallback
