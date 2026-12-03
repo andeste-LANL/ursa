@@ -203,10 +203,7 @@ def built_models(monkeypatch):
         built.append(kwargs)
         return model
 
-    monkeypatch.setattr("ursa.cli.config.init_chat_model", fake_init)
-    monkeypatch.setattr(
-        "ursa.cli.runtime.start_mcp_client", lambda servers: None
-    )
+    monkeypatch.setattr("langchain.chat_models.init_chat_model", fake_init)
     return built
 
 
@@ -219,6 +216,7 @@ async def test_hitl_builds_role_models_and_shares_them_per_tier(
     )
     hitl = HITL(config)
     try:
+        hitl.model  # the main model is built before the tiers
         assert sorted(hitl.role_llms) == ["safety", "summary"]
         assert hitl.role_llms["safety"] is hitl.role_llms["summary"]
         assert [k["model"] for k in built_models] == [
@@ -275,16 +273,19 @@ async def test_reconfigure_model_survives_tier_failure(
         await hitl.aclose()
 
 
-async def test_hitl_startup_fails_loudly_when_tier_cannot_be_built(
+async def test_a_tier_that_cannot_be_built_fails_when_first_needed(
     tmp_path, built_models, monkeypatch
 ):
     monkeypatch.setattr(
         "ursa.util.tiers.validate_model_provider",
         MagicMock(side_effect=ValueError("no key for small-model")),
     )
-
-    with pytest.raises(ValueError, match="no key for small-model"):
-        HITL(_config(workspace=tmp_path))
+    hitl = HITL(_config(workspace=tmp_path))
+    try:
+        with pytest.raises(ValueError, match="no key for small-model"):
+            hitl.role_llms
+    finally:
+        await hitl.aclose()
 
 
 def test_setup_retarget_follows_provider_rename_for_tiers():

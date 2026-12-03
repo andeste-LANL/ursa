@@ -9,8 +9,7 @@ their own.
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
-
-from langchain.chat_models import BaseChatModel
+from typing import TYPE_CHECKING
 
 from ursa.cli.config import (
     STANDARD_TIER,
@@ -20,6 +19,9 @@ from ursa.cli.config import (
 )
 from ursa.security import enforce_model_group_policy
 from ursa.util.inference_providers import validate_model_provider
+
+if TYPE_CHECKING:
+    from langchain.chat_models import BaseChatModel
 
 
 class TierModels:
