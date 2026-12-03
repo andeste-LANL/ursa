@@ -437,9 +437,10 @@ async def test_environment_worker_builds_team_and_restores_member_secrets(
     seen = {}
 
     class FakeTeam:
-        def __init__(self, *, llm, config):
+        def __init__(self, *, llm, config, tiers):
             seen["llm"] = llm
             seen["config"] = config
+            seen["tiers"] = tiers
 
     async def fake_run(environment, task, *, run_id):
         seen["environment"] = environment
@@ -470,6 +471,7 @@ async def test_environment_worker_builds_team_and_restores_member_secrets(
         },
     )
     assert result == "complete"
+    assert seen["tiers"] is None  # no tiers configured
     assert seen["task"] == "Worker task"
     assert seen["run_id"] == "worker-run"
     assert seen["config"]["group"] == "default"

@@ -12,6 +12,7 @@ from ursa.cli.config import (
     UrsaConfig,
     deep_interp_env,
     load_config_file,
+    resolve_tiers,
     resolve_ursa_config,
     system_config_paths,
 )
@@ -188,6 +189,11 @@ class GlobalSettings(BaseModel):
     updated_at: str | None = None
     llm: LLMSettings = Field(default_factory=LLMSettings)
     embedding: EmbeddingSettings = Field(default_factory=EmbeddingSettings)
+    # Model tiers and roles come from the URSA config layers and are derived
+    # on every resolve, so they are never edited or persisted here.
+    models: dict[str, LLMSettings] = Field(default_factory=dict)
+    roles: dict[str, str] = Field(default_factory=dict)
+    tiers_error: str | None = None
     runner: RunnerSettings = Field(default_factory=RunnerSettings)
     mcp: MCPSettings = Field(default_factory=MCPSettings)
     tools: ToolSettings = Field(default_factory=ToolSettings)
@@ -317,6 +323,18 @@ def _apply_ursa_models_to_dashboard_settings(
             section["credential_target"] = None
 
     apply_model(data["llm"], config.llm_model, embedding=False)
+    data["models"], data["roles"] = {}, dict(config.roles)
+    data["tiers_error"] = None
+    try:
+        for name, tier in resolve_tiers(config).items():
+            # A tier without its own credential reuses the main model's.
+            section = deepcopy(data["llm"])
+            apply_model(section, tier, embedding=False)
+            data["models"][name] = section
+    except ValueError as exc:
+        # A bad tier must not take the whole dashboard down; runs that need
+        # tiers fail with this message instead.
+        data["models"], data["tiers_error"] = {}, str(exc)
     if config.emb_model is None:
         data["embedding"]["model"] = None
         data["embedding"]["base_url"] = None

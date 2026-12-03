@@ -13,7 +13,7 @@ import yaml
 
 from ursa.util.http import inject_truststore_into_ssl
 
-from .worker_main import _init_llm, _redact_secrets
+from .worker_main import _UNSET, _init_llm, _redact_secrets
 
 
 def _read_secrets_stdin(*, max_bytes: int = 1_000_000) -> dict[str, Any]:
@@ -26,6 +26,7 @@ def _read_secrets_stdin(*, max_bytes: int = 1_000_000) -> dict[str, Any]:
     if not isinstance(value, dict) or set(value) - {
         "llm_api_key",
         "member_api_keys",
+        "tier_api_keys",
     }:
         raise ValueError("Worker secret payload contains unknown fields")
     member_keys = value.get("member_api_keys") or {}
@@ -34,9 +35,16 @@ def _read_secrets_stdin(*, max_bytes: int = 1_000_000) -> dict[str, Any]:
         for key, item in member_keys.items()
     ):
         raise ValueError("Worker member credentials are invalid")
+    tier_keys = value.get("tier_api_keys") or {}
+    if not isinstance(tier_keys, dict) or not all(
+        isinstance(key, str) and (item is None or isinstance(item, str))
+        for key, item in tier_keys.items()
+    ):
+        raise ValueError("Worker tier credentials are invalid")
     return {
         "llm_api_key": value.get("llm_api_key"),
         "member_api_keys": member_keys,
+        "tier_api_keys": tier_keys,
     }
 
 
@@ -48,6 +56,26 @@ def _result_text(result: Any) -> str:
             if isinstance(result.get(key), str):
                 return result[key]
     return str(result)
+
+
+def _build_tiers(tiers: dict[str, Any], keys: dict[str, str | None]):
+    """`TierModels` over the launch's tier settings, or ``None`` without any."""
+    from ursa.util.tiers import TierModels
+
+    models = tiers.get("models") or {}
+    if not models:
+        return None
+
+    def factory(name: str, settings: dict[str, Any]):
+        def build():
+            return _init_llm(settings, api_key_override=keys.get(name, _UNSET))
+
+        return build
+
+    return TierModels(
+        {name: factory(name, cfg) for name, cfg in models.items()},
+        tiers.get("roles") or {},
+    )
 
 
 async def _run(args: argparse.Namespace, secrets: dict[str, Any]) -> Any:
@@ -75,22 +103,28 @@ async def _run(args: argparse.Namespace, secrets: dict[str, Any]) -> Any:
             llm_cfg,
             api_key_override=secrets.get("llm_api_key"),
         )
+        tiers = _build_tiers(
+            launch.get("tiers") or {}, secrets.get("tier_api_keys") or {}
+        )
         if args.environment_type == "agent_team":
             environment = AgentTeamEnvironment(
                 llm=llm,
                 config=config,
+                tiers=tiers,
             )
 
         elif args.environment_type == "agent_symposium":
             environment = AgentSymposiumEnvironment(
                 llm=llm,
                 config=config,
+                tiers=tiers,
             )
 
         elif args.environment_type == "agent_elo":
             environment = AgentEloEnvironment(
                 llm=llm,
                 config=config,
+                tiers=tiers,
             )
 
         else:
@@ -135,6 +169,7 @@ def main() -> int:
             for value in [
                 secrets.get("llm_api_key"),
                 *(secrets.get("member_api_keys") or {}).values(),
+                *(secrets.get("tier_api_keys") or {}).values(),
             ]
             if isinstance(value, str) and value
         ]

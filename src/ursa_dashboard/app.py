@@ -5537,6 +5537,38 @@ def create_app(*, credential_store: CredentialStore | None = None) -> FastAPI:
     }
   }
 
+  function renderTiers(settings) {
+    const models = settings.models || {};
+    const roles = settings.roles || {};
+    const names = Object.keys(models);
+    const section = $('#tiersSection');
+    if (!section) return;
+    const error = settings.tiers_error || '';
+    section.style.display = (names.length || Object.keys(roles).length || error) ? '' : 'none';
+    $('#tiersError').textContent = error ? 'Tiers are misconfigured: ' + error : '';
+    const list = $('#tiersList');
+    list.innerHTML = '';
+    const byTier = {};
+    for (const [role, tier] of Object.entries(roles)) (byTier[tier] = byTier[tier] || []).push(role);
+    const rows = [['standard', null]].concat(names.map(n => [n, models[n]]));
+    for (const [name, m] of rows) {
+      const row = document.createElement('div');
+      row.className = 'fieldRow';
+      let detail;
+      if (m === null) {
+        detail = 'the main model above';
+      } else {
+        const effort = (m.model_kwargs || {}).reasoning_effort || ((m.model_kwargs || {}).reasoning || {}).effort;
+        const where = m.inference_provider || m.base_url || 'same endpoint as the main model';
+        const key = m.credential_source === 'none' ? 'no key' : (m.credential_source || 'no key');
+        detail = [m.model || '(unset)', effort ? 'effort ' + effort : '', where, key].filter(Boolean).join(' · ');
+      }
+      const used = (byTier[name] || []).join(', ');
+      row.innerHTML = `<div class="label">${escHtml(name)}</div><div class="muted small">${escHtml(detail)}${used ? '<br>roles: ' + escHtml(used) : ''}</div>`;
+      list.appendChild(row);
+    }
+  }
+
   async function loadSettings(opts={}) {
     defaultConfigDraft = null;
     $('#settingsModal').setAttribute('aria-hidden', 'false');
@@ -5578,6 +5610,8 @@ def create_app(*, credential_store: CredentialStore | None = None) -> FastAPI:
     $('#set_embedding_api_key').value = '';
     const embeddingModelKwargs = embedding.model_kwargs || {};
     $('#set_embedding_model_kwargs').value = Object.keys(embeddingModelKwargs).length ? JSON.stringify(embeddingModelKwargs, null, 2) : '';
+
+    renderTiers(state.settings);
 
     await refreshInferenceProviders();
     renderInferenceProviderOptions('llm', llm.inference_provider || '');
@@ -6763,16 +6797,23 @@ textarea.input { width: 100%; box-sizing: border-box; resize: vertical; }
             settings = _effective_settings().model_dump(mode="json")
             llm = settings.get("llm") or {}
             runner = settings.get("runner") or {}
+            tiers = {
+                "models": settings.get("models") or {},
+                "roles": settings.get("roles") or {},
+                "error": settings.get("tiers_error"),
+            }
             await asyncio.to_thread(
                 environment_rm.validate_credentials,
                 llm=llm,
                 config_mapping=launch.config_mapping,
+                tiers=tiers,
             )
             manifest = await environment_rm.create_run(
                 launch=launch,
                 prompt=req.prompt,
                 llm=llm,
                 runner=runner,
+                tiers=tiers,
                 run_id=req.run_id,
                 replace_existing=req.replace_existing,
             )
@@ -7354,6 +7395,12 @@ textarea.input { width: 100%; box-sizing: border-box; resize: vertical; }
             </div>
             <div class="fieldRow"><div class="label">Model kwargs</div><textarea class="input" id="set_model_kwargs" rows="7" placeholder='{{"max_completion_tokens":25000,"temperature":0.5,"reasoning": {{"effort": "medium"}}}}' style="font-family: var(--mono);"></textarea></div>
             <div class="muted small" style="margin: 2px 0 10px">Additional JSON object passed to LangChain init_chat_model. Explicit fields above still take precedence for model and base_url.</div>
+          </div>
+          <div class="section" id="tiersSection" style="display:none">
+            <div class="sectionHead">Model tiers and roles</div>
+            <div class="muted small" style="margin: 2px 0 10px">Read-only. Defined by <code>models</code> and <code>roles</code> in the URSA config file. Environment members can name a tier in their <code>model</code> field, and the roles pick the model for the command safety check and delegated jobs.</div>
+            <div id="tiersError" class="muted small" style="color: var(--danger, #c0392b)"></div>
+            <div id="tiersList"></div>
           </div>
         </div>
 

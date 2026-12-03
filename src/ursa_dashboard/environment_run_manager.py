@@ -13,6 +13,7 @@ from typing import Any, Literal, Mapping
 
 import yaml
 
+from ursa.cli.config import STANDARD_TIER
 from ursa.environments.config import (
     AgentEloConfig,
     AgentSymposiumConfig,
@@ -136,9 +137,28 @@ def _validate_simple_name(value: Any, *, label: str) -> str:
     return name
 
 
+def _member_tier_names(value: Any) -> set[str]:
+    """Tier names that members of an environment config refer to.
+
+    A member's ``model`` is a string only when it names a model tier.
+    """
+    names: set[str] = set()
+    if isinstance(value, Mapping):
+        if isinstance(value.get("model"), str):
+            names.add(value["model"])
+        for key, item in value.items():
+            # A full model mapping has its own "model" string (a model id).
+            if key != "model":
+                names |= _member_tier_names(item)
+    elif isinstance(value, list | tuple):
+        for item in value:
+            names |= _member_tier_names(item)
+    return names
+
+
 def _validate_model(model: Any, *, group: str, label: str) -> None:
-    if model is None:
-        return
+    if model is None or isinstance(model, str):
+        return  # A string names a model tier; it is checked at launch.
     raw = (
         model.model_dump(exclude_none=True)
         if hasattr(model, "model_dump")
@@ -341,14 +361,56 @@ class EnvironmentRunManager:
         *,
         llm: Mapping[str, Any],
         config_mapping: Mapping[str, Any],
+        tiers: Mapping[str, Any] | None = None,
     ) -> None:
-        self._resolve_credentials(llm=llm, config_mapping=config_mapping)
+        self._resolve_credentials(
+            llm=llm, config_mapping=config_mapping, tiers=tiers
+        )
+
+    def _resolve_tier_keys(
+        self,
+        *,
+        config_mapping: Mapping[str, Any],
+        tiers: Mapping[str, Any] | None,
+    ) -> dict[str, str | None]:
+        """Keys for the model tiers this run uses (roles and member models)."""
+        tiers = tiers or {}
+        models = tiers.get("models") or {}
+        roles = tiers.get("roles") or {}
+        used = {
+            name for name in roles.values() if name != STANDARD_TIER
+        } | _member_tier_names(config_mapping)
+        used.discard(STANDARD_TIER)
+        if tiers.get("error") and used:
+            raise CredentialConfigurationError(
+                f"Model tiers are misconfigured: {tiers['error']}"
+            )
+        keys: dict[str, str | None] = {}
+        for name in sorted(used):
+            if name not in models:
+                known = ", ".join([STANDARD_TIER, *models])
+                raise CredentialConfigurationError(
+                    f"Unknown model tier '{name}'. Known tiers: {known}"
+                )
+            try:
+                keys[name] = resolve_api_key(
+                    models[name],
+                    group=self.group,
+                    kind="llm",
+                    store=self.credential_store,
+                )
+            except CredentialConfigurationError as exc:
+                raise CredentialConfigurationError(
+                    f"Model tier '{name}': {exc}"
+                ) from exc
+        return keys
 
     def _resolve_credentials(
         self,
         *,
         llm: Mapping[str, Any],
         config_mapping: Mapping[str, Any],
+        tiers: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         if bool(llm.get("disabled")) or str(llm.get("model") or "").lower() in {
             "none",
@@ -390,7 +452,13 @@ class EnvironmentRunManager:
                     f"Member model API-key environment variable {name!r} is not set."
                 )
             member_keys[name] = value
-        return {"llm_api_key": main_key, "member_api_keys": member_keys}
+        return {
+            "llm_api_key": main_key,
+            "member_api_keys": member_keys,
+            "tier_api_keys": self._resolve_tier_keys(
+                config_mapping=config_mapping, tiers=tiers
+            ),
+        }
 
     async def create_run(
         self,
@@ -399,6 +467,7 @@ class EnvironmentRunManager:
         prompt: str,
         llm: dict[str, Any],
         runner: dict[str, Any],
+        tiers: dict[str, Any] | None = None,
         run_id: str | None = None,
         replace_existing: bool = False,
     ) -> dict[str, Any]:
@@ -515,6 +584,7 @@ class EnvironmentRunManager:
                     "group": self.group,
                     "prompt": prompt,
                     "llm": llm,
+                    "tiers": tiers or {},
                     "runner": runner,
                     "definition_path": str(definition_path),
                 },
@@ -644,6 +714,7 @@ class EnvironmentRunManager:
                 self._resolve_credentials,
                 llm=launch.get("llm") or {},
                 config_mapping=config_mapping,
+                tiers=launch.get("tiers") or {},
             )
         except Exception as exc:
             self._update_manifest(
