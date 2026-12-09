@@ -1164,6 +1164,35 @@ def resolve_tiers(
     return tiers
 
 
+def _add_user_role_files(config: UrsaConfig) -> None:
+    """Fold the user's role files into ``config`` (the config wins by name).
+
+    A role file adds a role to ``agent_roles``, makes it a delegate, and, if
+    it names a known tier and ``roles`` does not place it yet, sets its tier.
+    """
+    from ursa.roles.files import load_role_files
+
+    role_files, _ = load_role_files()
+    for name, role_file in role_files.items():
+        if name in config.agent_roles:
+            continue
+        config.agent_roles[name] = role_file.role
+        if name not in config.delegates:
+            config.delegates.append(name)
+        tier = role_file.tier
+        if tier is None or name in config.roles:
+            continue
+        if tier != STANDARD_TIER and tier not in config.models:
+            logger.warning(
+                "Role file %s names unknown tier '%s'; the role uses the "
+                "main model",
+                role_file.path,
+                tier,
+            )
+            continue
+        config.roles[name] = tier
+
+
 def resolve_ursa_config(config: UrsaConfig) -> UrsaConfig:
     """Resolve and group-policy-check config after validation and merging."""
     # Copy public fields independently while retaining the same private
@@ -1191,6 +1220,8 @@ def resolve_ursa_config(config: UrsaConfig) -> UrsaConfig:
         model = model.resolve_inference_provider(resolved.inference_providers)
         enforce_group_base_url_policy(model.base_url, resolved.group)
         setattr(resolved, field_name, model)
+
+    _add_user_role_files(resolved)
 
     # Fail at load time on a tier that cannot be built; the concrete configs
     # are derived again by whoever builds the models.

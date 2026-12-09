@@ -54,6 +54,18 @@ def default_user_config_path() -> Path:
     return user_config_paths()[-1]
 
 
+def user_roles_dir() -> Path:
+    """Folder of the user's role files (``URSA_ROLES_DIR`` overrides it).
+
+    It sits next to the user config file, never next to an explicit
+    ``--config`` file, so what a role file may do cannot depend on which
+    project's config is loaded.
+    """
+    if override := os.environ.get("URSA_ROLES_DIR"):
+        return Path(override).expanduser()
+    return default_user_config_path().parent / "roles"
+
+
 SSH_ENV_VARS = ("SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY")
 KITTY_KEYBOARD_ENV_VARS = (
     "ALACRITTY_WINDOW_ID",

@@ -41,6 +41,7 @@ from ursa.cli.rag_management import (
     add_rag_subcommands,
     handle_rag_command,
 )
+from ursa.cli.roles import add_roles_subcommands
 from ursa.cli.self import add_self_subcommands
 from ursa.util.http import inject_truststore_into_ssl
 
@@ -143,6 +144,8 @@ def build_parser() -> ArgumentParser:
     # Credential management commands
     add_auth_subcommands(subparsers)
 
+    add_roles_subcommands(subparsers)
+
     add_self_subcommands(subparsers)
 
     exec_parser = ArgumentParser()
@@ -213,6 +216,13 @@ def main(args=None):
         case "auth":
             auth_config = cfg.auth
             command_config = auth_config[auth_config.subcommand]
+            command_values = command_config.as_dict()
+            handler = command_values.pop("handler")
+            handler(**command_values)
+            return
+        case "role":
+            roles_config = cfg.role
+            command_config = roles_config[roles_config.subcommand]
             command_values = command_config.as_dict()
             handler = command_values.pop("handler")
             handler(**command_values)

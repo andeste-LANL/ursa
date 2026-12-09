@@ -155,3 +155,11 @@ def embedding_model():
         "model_provider": "fake",
     }
     return model
+
+
+@pytest.fixture(autouse=True)
+def _isolated_user_roles(monkeypatch, tmp_path_factory):
+    """Never read the developer's real role files."""
+    monkeypatch.setenv(
+        "URSA_ROLES_DIR", str(tmp_path_factory.mktemp("user-roles"))
+    )
