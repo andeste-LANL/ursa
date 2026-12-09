@@ -55,6 +55,10 @@ ursa self doctor --json
 `self doctor` resolves the configuration and runs live provider, model (chat,
 forced tool use, structured output, and embeddings), and MCP server checks.
 
+List, check and install delegation roles with `ursa role list`,
+`ursa role check <file>` and `ursa role import <file>`; see
+[Role files](agents/delegation.md#role-files).
+
 When installed with `uv tool install`, run `ursa self update` to update URSA
 or `ursa self modify --help` to change extras, additional packages, or the
 selected version/source revision.

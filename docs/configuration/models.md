@@ -213,17 +213,36 @@ models, for example the `safety` check. See
 
 ### Tiers in the dashboard
 
-The dashboard reads `models` and `roles` from the URSA config file and shows
-them, read-only, under **Settings → LLM**. Edit the config file to change
-them. They apply to **Environment Runs**: members may name a tier, and the
-`roles` apply to each member agent. Chat and workflow sessions in the
-dashboard still use the single model from the settings, and the dashboard
-ignores `delegates` and `agent_roles`.
+**Settings → Default config → Model tiers and roles** edits the `models`,
+`roles` and `delegates` keys of your user config file, the same file as the
+default models above. Each tier has a name, a model, a reasoning effort and an
+endpoint: the main model's endpoint and key (the default), one of your
+inference providers, a base URL, or none of these. Roles pick a tier, and the
+delegates list picks the roles the chat agent may hand jobs to. Keys the file
+already holds for a tier are kept while its endpoint stays the same, and the
+dashboard never writes a raw API key. Saving works like the rest of that pane:
+unrelated settings are kept, a backup is written, and a config that changed on
+disk since you opened the pane is refused.
+
+**Settings → LLM** shows the effective tiers, which also include values from
+other config layers and from [role files](../agents/delegation.md#role-files).
+
+Sessions use them. Each run records the tiers, roles and delegates it started
+with, so editing them affects new runs only:
+
+- The `safety` role (and any other role model) applies to the chat, execute and
+  plan-and-execute agents. The other dashboard workflows use the main model.
+- The chat agent gets the `delegate` tool when `delegates` is not empty.
+- Environment members may name a tier as their `model`, and the `roles` apply
+  to each member agent.
+
+A tier follows the main model's endpoint. A session that overrides the main
+model's endpoint in its own settings does not move the tiers with it.
 
 A run resolves the credentials of only the tiers it uses, with the same
 sources as the main model (`environment`, `keyring`, `stored`). A missing key
-fails the launch with a message naming the tier. Keys reach the run's worker
-process over stdin, never through its files or command line.
+rejects the message or launch with a text naming the tier. Keys reach the
+run's worker process over stdin, never through its files or command line.
 
 ## Temporary CLI overrides
 
