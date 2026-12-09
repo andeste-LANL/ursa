@@ -143,7 +143,7 @@ pycodestyle.max-doc-length = 80
 "examples/**/*.py" = ["T201", "TID251"]
 
 [tool.setuptools.package-data]
-ursa = ["cli/tui/*.tcss", "cli/setup/*.tcss", "observability/pricing.json", "roles/builtin/*.yaml"]
+ursa = ["cli/tui/*.tcss", "cli/setup/*.tcss", "observability/pricing.json", "roles/builtin/*.yaml", "skills/builtin/*/SKILL.md"]
 ursa_dashboard = ["logo/logo.png"]
 
 [tool.pytest.ini_options]

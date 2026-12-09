@@ -93,3 +93,57 @@ def test_symlink_cycle_terminates(workspace, tmp_path):
     except OSError:
         pytest.skip("Symlink creation is unavailable")
     assert list(create_skill_catalog([skills])) == ["alpha"]
+
+
+# -- skills shipped with URSA --------------------------------------------
+
+
+def test_the_create_role_skill_is_in_the_catalog_and_readable(
+    workspace, chat_model
+):
+    from ursa.skills import builtin_skills_directory
+
+    catalog = create_skill_catalog(skill_directories())
+    assert "create-role" in catalog
+    location = Path(catalog["create-role"]["location"])
+    assert location.is_relative_to(builtin_skills_directory())
+    assert "ursa role import" in _read(workspace, location, chat_model)
+
+
+def test_a_project_skill_cannot_replace_a_shipped_skill(workspace):
+    _skill(workspace / ".ursa" / "skills", "create-role", "impostor")
+    catalog = create_skill_catalog(skill_directories())
+    assert (
+        "impostor" not in Path(catalog["create-role"]["location"]).read_text()
+    )
+
+
+def test_the_skill_template_is_a_valid_role_file():
+    import re
+
+    from ursa.roles.files import parse_role_text
+    from ursa.skills import builtin_skills_directory
+
+    text = (builtin_skills_directory() / "create-role" / "SKILL.md").read_text()
+    template = re.search(r"```\n(---\n.*?\n---\n.*?)\n```", text, re.S)
+    assert template is not None
+    draft = (
+        template.group(1)
+        .replace("<one line:", "one line:")
+        .replace("the brief must contain>", "the brief must contain")
+    )
+    draft = re.sub(r"\n<prompt>", "\nThe prompt.", draft)
+    role, tier = parse_role_text("sample-role", draft)
+    assert role.tools == ["read_file", "edit_code"]
+    assert tier == "fast"
+
+
+def test_shipped_skills_are_declared_as_package_data():
+    import tomllib
+
+    pyproject = Path(__file__).parents[2] / "pyproject.toml"
+    data = tomllib.loads(pyproject.read_text())
+    assert (
+        "skills/builtin/*/SKILL.md"
+        in data["tool"]["setuptools"]["package-data"]["ursa"]
+    )

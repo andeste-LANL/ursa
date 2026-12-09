@@ -12,10 +12,19 @@ import yaml
 _INVALID_SKILLS: dict[str, str] = {}
 
 
+def builtin_skills_directory() -> Path:
+    """Folder of the skills shipped with URSA."""
+    return Path(__file__).resolve().parent / "builtin"
+
+
 def skill_directories() -> list[Path]:
-    """Resolved skill roots in catalog/authorization precedence order."""
+    """Resolved skill roots in catalog/authorization precedence order.
+
+    The skills shipped with URSA come first, so a project cannot replace one
+    by giving its own skill the same name.
+    """
     configured = os.environ.get("URSA_SKILLS_PATH", "")
-    roots = [Path.cwd() / ".ursa" / "skills"]
+    roots = [builtin_skills_directory(), Path.cwd() / ".ursa" / "skills"]
     roots.extend(
         Path(value.strip()).expanduser()
         for value in configured.split(os.pathsep)
