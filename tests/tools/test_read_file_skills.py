@@ -127,13 +127,7 @@ def test_the_skill_template_is_a_valid_role_file():
     text = (builtin_skills_directory() / "create-role" / "SKILL.md").read_text()
     template = re.search(r"```\n(---\n.*?\n---\n.*?)\n```", text, re.S)
     assert template is not None
-    draft = (
-        template.group(1)
-        .replace("<one line:", "one line:")
-        .replace("the brief must contain>", "the brief must contain")
-    )
-    draft = re.sub(r"\n<prompt>", "\nThe prompt.", draft)
-    role, tier = parse_role_text("sample-role", draft)
+    role, tier = parse_role_text("sample-role", template.group(1))
     assert role.tools == ["read_file", "edit_code"]
     assert tier == "fast"
 
