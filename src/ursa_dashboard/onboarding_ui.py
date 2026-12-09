@@ -50,7 +50,18 @@ CONFIG_EDITOR_HTML = r"""
     <div class="configModelCard" id="configLlmFields"></div>
     <label class="configCheck"><input id="configEmbeddingEnabled" type="checkbox" /> Configure an embedding model for document search</label>
     <div class="configModelCard" id="configEmbeddingFields"></div>
-    <h3>3. Test your connection</h3>
+    <h3>3. Model tiers and roles <span class="muted small">(optional)</span></h3>
+    <p class="muted small">A tier is a named model, such as a cheap fast one or a strong deep one. Roles choose which tier does a job: <code>safety</code> checks shell commands before they run, and the other roles are specialists the chat agent can delegate to. Anything left unset uses the language model above.</p>
+    <div class="configNotice hidden" id="configTiersNotice"></div>
+    <div id="configTiers"></div>
+    <button class="btn" type="button" id="addConfigTierBtn">+ Add tier</button>
+    <h4>Roles</h4>
+    <div id="configRoles"></div>
+    <h4>Delegates</h4>
+    <p class="muted small">Roles the chat agent may hand a bounded job to. Roles from your own role files are always on. To make a new role, ask the chat agent to create one, then run <code>ursa role import</code> on the draft.</p>
+    <div id="configDelegates"></div>
+    <p class="muted small" id="configRoleProblems"></p>
+    <h3>4. Test your connection</h3>
     <p class="muted small">Each test sends a tiny request to the selected model and may incur a small provider charge. Testing does not save your changes.</p>
     <div class="configTestActions configTests">
       <div><button class="btn" id="testConfigLlmBtn" type="button">Test language model</button><div class="configTestResult" id="configLlmTestResult" role="status" aria-live="polite" data-state="idle">Not tested yet.</div></div>
@@ -234,6 +245,135 @@ ONBOARDING_JS = r"""
     }
   }
 
+
+  const TIER_ENDPOINTS = [['inherit', 'Same endpoint and key as the language model'], ['provider', 'A provider you configured'], ['base_url', 'Its own Base URL (no key)'], ['native', "The model library's default endpoint"]];
+  const TIER_EFFORTS = ['low', 'medium', 'high'];
+  let configTierDraft = [];
+  let configTiersRendered = false;
+
+  function configTierCard(tier, index) {
+    const options = {...(tier.options || {})};
+    const effort = options.reasoning_effort;
+    delete options.reasoning_effort;
+    const card = document.createElement('div');
+    card.className = 'configModelCard configTierCard';
+    card.dataset.index = index;
+    card.innerHTML = `<div class="configFields">
+      <label>Tier name<input class="input" data-tier="name" value="${escHtml(tier.name || '')}" placeholder="fast" spellcheck="false" ${tier._new ? '' : 'readonly'} /></label>
+      <label>Model<input class="input" data-tier="model" value="${escHtml(tier.model || '')}" placeholder="provider:model-name" spellcheck="false" /></label>
+      <label>Endpoint<select class="input" data-tier="endpoint">${TIER_ENDPOINTS.map(([value, text]) => `<option value="${value}" ${value === tier.endpoint ? 'selected' : ''}>${text}</option>`).join('')}</select></label>
+      <label data-tier-row="provider">Inference provider<select class="input" data-tier="inference_provider">${configProviderOptions(tier.inference_provider)}</select></label>
+      <label class="configFullWidth" data-tier-row="base_url">Base URL<input class="input" data-tier="base_url" value="${escHtml(tier.base_url || '')}" placeholder="https://your-endpoint/v1" /></label>
+      <label>Reasoning effort<select class="input" data-tier="effort"><option value="">Model default</option>${TIER_EFFORTS.map(v => `<option value="${v}" ${v === effort ? 'selected' : ''}>${v}</option>`).join('')}</select></label>
+    </div>${tier.own_credentials ? '<p class="configCredentialHint">This tier has its own API key in your config file. It is kept while the endpoint stays the same.</p>' : ''}<details><summary>Advanced model options</summary><textarea class="input" data-tier="options" rows="3" aria-label="Advanced options for tier ${escHtml(tier.name || '')}">${escHtml(JSON.stringify(options, null, 2))}</textarea></details><button class="btn" type="button" data-tier-remove>Remove tier</button>`;
+    const showRows = () => {
+      const mode = $('[data-tier="endpoint"]', card).value;
+      $('[data-tier-row="provider"]', card).classList.toggle('hidden', mode !== 'provider');
+      $('[data-tier-row="base_url"]', card).classList.toggle('hidden', mode !== 'base_url');
+    };
+    $('[data-tier="endpoint"]', card).onchange = showRows;
+    showRows();
+    $('[data-tier="name"]', card).onchange = () => { syncTierDraft(); renderConfigRoles(); };
+    $('[data-tier-remove]', card).onclick = () => { syncTierDraft(); configTierDraft.splice(index, 1); renderConfigTiers(true); };
+    return card;
+  }
+
+  function syncTierDraft() {
+    // Keep what the user typed when the cards are redrawn.
+    configTierDraft = $$('.configTierCard').map(card => {
+      const field = name => $(`[data-tier="${name}"]`, card);
+      const options = _jsonObjectFromTextarea(`.configTierCard[data-index="${card.dataset.index}"] [data-tier="options"]`, 'Tier options');
+      if (field('effort').value) options.reasoning_effort = field('effort').value;
+      return {name:field('name').value.trim(), model:field('model').value.trim(), endpoint:field('endpoint').value, inference_provider:field('inference_provider').value || null, base_url:field('base_url').value.trim() || null, options, own_credentials:configTierDraft[Number(card.dataset.index)]?.own_credentials, _new:!field('name').readOnly};
+    });
+  }
+
+  function configTierNames() {
+    return $$('.configTierCard [data-tier="name"]').map(input => input.value.trim()).filter(Boolean);
+  }
+
+  function renderConfigRoles() {
+    const draft = defaultConfigDraft;
+    const effective = draft.effective || {};
+    const catalog = effective.role_catalog || [];
+    const tiers = configTierNames();
+    const selected = {...(draft.roles || {})};
+    for (const select of $$('#configRoles select')) selected[select.dataset.role] = select.value;
+    const names = ['safety', ...catalog.map(role => role.name), ...Object.keys(selected)];
+    const unique = [...new Set(names)];
+    const box = $('#configRoles');
+    box.replaceChildren();
+    for (const name of unique) {
+      const entry = catalog.find(role => role.name === name);
+      const row = document.createElement('label');
+      row.className = 'configCheck';
+      const options = ['<option value="">Not set (language model)</option>', '<option value="standard">standard (language model)</option>', ...tiers.map(tier => `<option value="${escHtml(tier)}">${escHtml(tier)}</option>`)];
+      row.innerHTML = `<span>${escHtml(name)}${name === 'safety' ? ' · checks shell commands' : entry ? ' · ' + escHtml(entry.source) : ''}</span> <select class="input" data-role="${escHtml(name)}">${options.join('')}</select>`;
+      box.appendChild(row);
+      const select = $('select', row);
+      select.value = selected[name] || '';
+      if (select.value !== (selected[name] || '')) select.value = '';
+      const inherited = effective.roles?.[name];
+      if (inherited && inherited !== (draft.roles || {})[name] && !select.value) {
+        const note = document.createElement('span');
+        note.className = 'muted small';
+        note.textContent = ` Currently ${inherited} (from a role file or another config layer).`;
+        row.appendChild(note);
+      }
+    }
+  }
+
+  function renderConfigDelegates() {
+    const draft = defaultConfigDraft;
+    const catalog = (draft.effective?.role_catalog || []);
+    const chosen = new Set(draft.delegates || []);
+    const box = $('#configDelegates');
+    box.replaceChildren();
+    for (const role of catalog) {
+      const label = document.createElement('label');
+      label.className = 'configCheck';
+      const input = document.createElement('input');
+      input.type = 'checkbox';
+      input.dataset.delegate = role.name;
+      input.checked = role.file_defined || chosen.has(role.name);
+      input.disabled = Boolean(role.file_defined);
+      label.append(input, document.createTextNode(` ${role.name} — ${role.description.length > 110 ? role.description.slice(0, 109) + '…' : role.description}`));
+      box.appendChild(label);
+    }
+    const problems = Object.entries(draft.effective?.role_file_problems || {});
+    $('#configRoleProblems').textContent = problems.length ? 'Ignored role files: ' + problems.map(([file, why]) => `${file} (${why})`).join('; ') : '';
+  }
+
+  function renderConfigTiers(keepDraft = false) {
+    const draft = defaultConfigDraft;
+    configTiersRendered = true;
+    if (!keepDraft) configTierDraft = Object.entries(draft.models || {}).map(([name, tier]) => ({...tier, name}));
+    const box = $('#configTiers');
+    box.replaceChildren(...configTierDraft.map(configTierCard));
+    const error = draft.effective?.tiers_error;
+    $('#configTiersNotice').textContent = error ? 'Your effective tiers have a problem: ' + error : '';
+    $('#configTiersNotice').classList.toggle('hidden', !error);
+    renderConfigRoles();
+    renderConfigDelegates();
+  }
+
+  function collectConfigTiers() {
+    // Without the tier cards on screen, leave the file's tiers alone.
+    if (!configTiersRendered) return {};
+    syncTierDraft();
+    const models = {};
+    for (const tier of configTierDraft) {
+      if (!tier.name) throw new Error('Give every tier a name.');
+      if (models[tier.name]) throw new Error(`Tier name '${tier.name}' is used twice.`);
+      models[tier.name] = {model:tier.model, endpoint:tier.endpoint, inference_provider:tier.endpoint === 'provider' ? tier.inference_provider : null, base_url:tier.endpoint === 'base_url' ? tier.base_url : null, options:tier.options};
+    }
+    const roles = {};
+    for (const select of $$('#configRoles select')) if (select.value) roles[select.dataset.role] = select.value;
+    const delegates = $$('#configDelegates input[data-delegate]').filter(input => input.checked && !input.disabled).map(input => input.dataset.delegate);
+    return {models, roles, delegates};
+  }
+
+
   function renderConfigProviders() {
     const list = $('#configProviders');
     list.replaceChildren();
@@ -275,6 +415,10 @@ ONBOARDING_JS = r"""
           const selected = select.value === previousName ? provider.name : select.value;
           select.innerHTML = configProviderOptions(selected);
         }
+        for (const select of $$('.configTierCard [data-tier="inference_provider"]')) {
+          const selected = select.value === previousName ? provider.name : select.value;
+          select.innerHTML = configProviderOptions(selected);
+        }
       };
     }
   }
@@ -291,9 +435,11 @@ ONBOARDING_JS = r"""
       $('#defaultConfigPriority').classList.toggle('hidden', !defaultConfigDraft.higher_priority_config);
       renderConfigProviders();
       renderConfigModels();
+      renderConfigTiers();
       configStatus(defaultConfigDraft.exists ? 'Loaded your existing config. Unrelated settings will be kept.' : 'Start with these suggested defaults, or enter the provider and models you use.');
     } catch (error) {
       defaultConfigDraft = null;
+      configTiersRendered = false;
       configStatus(error.message, true);
     }
   }
@@ -305,7 +451,7 @@ ONBOARDING_JS = r"""
       return {name:value('name'), base_url:value('base_url') || null, model_provider:value('model_provider') || null, credential_mode:value('credential_mode'), api_key_env:value('api_key_env') || null, api_key:value('api_key') || null};
     });
     const model = id => ({model:$(`#${id}Model`).value.trim(), inference_provider:$(`#${id}Provider`).value || null, base_url:$(`#${id}Url`).value.trim() || null, options:_jsonObjectFromTextarea(`#${id}Options`, 'Model options')});
-    return {revision:defaultConfigDraft.revision, providers, llm_model:model('configLlm'), emb_model:$('#configEmbeddingEnabled').checked ? model('configEmb') : null};
+    return {revision:defaultConfigDraft.revision, providers, llm_model:model('configLlm'), emb_model:$('#configEmbeddingEnabled').checked ? model('configEmb') : null, ...collectConfigTiers()};
   }
 
   async function saveDefaultConfig() {
@@ -319,6 +465,7 @@ ONBOARDING_JS = r"""
       applyTheme(state.settings?.ui?.theme || 'system');
       defaultConfigDraft = result;
       renderConfigProviders();
+      renderConfigTiers();
       configStatus('Defaults saved. New sessions will use them.');
       await refreshInferenceProviders();
       return true;
@@ -650,6 +797,11 @@ ONBOARDING_JS = r"""
     }).observe($('#ursaTour'));
     $('#reloadDefaultConfigBtn').onclick = () => {
       if (confirm('Reload defaults and discard edits in this config form?')) loadDefaultConfig();
+    };
+    $('#addConfigTierBtn').onclick = () => {
+      syncTierDraft();
+      configTierDraft.push({name:'', model:'', endpoint:'inherit', options:{}, _new:true});
+      renderConfigTiers(true);
     };
     $('#addConfigProviderBtn').onclick = () => {
       if (!defaultConfigDraft) return;
