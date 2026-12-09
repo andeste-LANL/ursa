@@ -10,6 +10,7 @@ from pydantic import BaseModel, Field, SecretStr, field_validator
 
 from ursa.cli.config import (
     UrsaConfig,
+    add_user_role_files,
     deep_interp_env,
     load_config_file,
     resolve_tiers,
@@ -274,7 +275,7 @@ def _resolve_dashboard_model_config(
     enforce_group_base_url_policy(llm.base_url, group)
     if embedding is not None:
         enforce_group_base_url_policy(embedding.base_url, group)
-    return config.model_copy(
+    resolved = config.model_copy(
         update={
             "group": group,
             "inference_providers": providers,
@@ -282,6 +283,8 @@ def _resolve_dashboard_model_config(
             "emb_model": embedding,
         }
     )
+    add_user_role_files(resolved)
+    return resolved
 
 
 def _apply_ursa_models_to_dashboard_settings(

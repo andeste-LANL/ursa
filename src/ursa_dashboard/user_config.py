@@ -18,7 +18,8 @@ from urllib.parse import urlsplit
 import yaml
 from pydantic import BaseModel, Field, SecretStr
 
-from ursa.cli.config import UrsaConfig, deep_interp_env
+from ursa.cli.config import STANDARD_TIER, UrsaConfig, deep_interp_env
+from ursa.roles import check_role_name
 from ursa.security import enforce_group_base_url_policy
 from ursa.util.crossplatform import user_config_paths
 
@@ -65,11 +66,45 @@ class DefaultModelEdit(BaseModel):
     options: dict[str, Any] = Field(default_factory=dict)
 
 
+TIER_NAME = re.compile(r"[a-z][a-z0-9_-]{0,31}")
+ENDPOINT_FIELDS = (
+    "model",
+    "model_provider",
+    "base_url",
+    "inference_provider",
+    "api_key",
+    "api_key_env",
+)
+
+TierEndpoint = Literal["inherit", "provider", "base_url", "native"]
+"""Where a tier's model runs.
+
+``inherit`` follows the main model's endpoint and credentials (the keys are
+absent from the file). ``provider`` names an inference provider. ``base_url``
+is an endpoint of its own. ``native`` writes explicit nulls so the tier uses
+the model library's own default endpoint. Absent and null differ in the
+config, which is why this is a mode rather than two nullable fields.
+"""
+
+
+class TierEdit(BaseModel):
+    model: str = Field(min_length=1, max_length=512)
+    endpoint: TierEndpoint = "inherit"
+    inference_provider: str | None = None
+    base_url: str | None = None
+    options: dict[str, Any] = Field(default_factory=dict)
+
+
 class UserConfigEdit(BaseModel):
     revision: str
     providers: list[ProviderEdit] = Field(max_length=100)
     llm_model: DefaultModelEdit
     emb_model: DefaultModelEdit | None = None
+    # ``None`` leaves the file's value alone, so a client that does not know
+    # about tiers keeps working. A value replaces the whole top-level key.
+    models: dict[str, TierEdit] | None = Field(default=None, max_length=32)
+    roles: dict[str, str] | None = Field(default=None, max_length=64)
+    delegates: list[str] | None = Field(default=None, max_length=64)
 
 
 def default_config_path() -> Path:
@@ -78,6 +113,14 @@ def default_config_path() -> Path:
         (path for path in reversed(paths) if path.is_file()),
         paths[-1] if paths else Path.home() / ".config/ursa/config.yaml",
     )
+
+
+def _set_or_drop(data: dict[str, Any], key: str, value: Any) -> None:
+    """Set ``key``, or remove it when ``value`` is empty."""
+    if value:
+        data[key] = value
+    else:
+        data.pop(key, None)
 
 
 def _revision(content: bytes) -> str:
@@ -123,6 +166,87 @@ def _model_view(raw: dict[str, Any] | None) -> dict[str, Any] | None:
         "inference_provider": provider,
         "base_url": base_url,
         "options": data,
+    }
+
+
+def _tier_endpoint(raw: dict[str, Any]) -> TierEndpoint:
+    if raw.get("inference_provider"):
+        return "provider"
+    if raw.get("base_url"):
+        return "base_url"
+    if "inference_provider" in raw or "base_url" in raw:
+        return "native"
+    return "inherit"
+
+
+def _tier_view(raw: dict[str, Any]) -> dict[str, Any]:
+    view = _model_view(raw) or {
+        "model": "",
+        "inference_provider": None,
+        "base_url": None,
+        "options": {},
+    }
+    view["endpoint"] = _tier_endpoint(raw)
+    view["own_credentials"] = bool(raw.get("api_key") or raw.get("api_key_env"))
+    return view
+
+
+def _check_options(options: dict[str, Any]) -> dict[str, Any]:
+    options = deepcopy(options)
+    assert_no_raw_api_key(options, context="model options")
+    if set(ENDPOINT_FIELDS) & options.keys():
+        raise ValueError(
+            "Use the model and provider fields above for endpoint and "
+            "credential settings."
+        )
+    return options
+
+
+def effective_tiers_view(settings, config: UrsaConfig) -> dict[str, Any]:
+    """What a session will actually use, from every config layer.
+
+    The editor shows the user file's own values; this is what they add up to,
+    so a tier defined by a higher-priority layer is visible and read-only.
+    """
+    from ursa.roles import available_roles, builtin_roles
+    from ursa.roles.files import load_role_files
+
+    files, problems = load_role_files()
+    builtin = builtin_roles()
+    catalog = []
+    for name, role in available_roles(config.agent_roles).items():
+        if name in files and files[name].role == role:
+            source = "user file"
+        elif builtin.get(name) == role:
+            source = "built-in"
+        else:
+            source = "config"
+        catalog.append({
+            "name": name,
+            "description": role.description,
+            "source": source,
+            "tools": role.tools,
+            "tier": config.roles.get(name),
+            "delegate": name in config.delegates,
+            "file_defined": name in files,
+        })
+    return {
+        "models": {
+            name: {
+                "model": tier.model,
+                "inference_provider": tier.inference_provider,
+                "base_url": tier.base_url,
+                "options": tier.model_kwargs,
+            }
+            for name, tier in settings.models.items()
+        },
+        "roles": dict(config.roles),
+        "delegates": list(config.delegates),
+        "tiers_error": settings.tiers_error,
+        "role_catalog": catalog,
+        "role_file_problems": {
+            path.name: problem for path, problem in problems.items()
+        },
     }
 
 
@@ -188,6 +312,12 @@ class UserConfigStore:
                 "llm_model": _model_view(data.get("llm_model"))
                 or _model_view(STARTER_CONFIG["llm_model"]),
                 "emb_model": _model_view(data.get("emb_model")),
+                "models": {
+                    str(name): _tier_view(raw or {})
+                    for name, raw in (data.get("models") or {}).items()
+                },
+                "roles": dict(data.get("roles") or {}),
+                "delegates": list(data.get("delegates") or []),
             }
 
     def prepare(
@@ -252,6 +382,7 @@ class UserConfigStore:
                 previous["api_key"] = {"keyring": key_id}
             providers[edit.name] = previous
 
+        previous_main = deepcopy(data.get("llm_model") or {})
         for field, edit in (
             ("llm_model", request.llm_model),
             ("emb_model", request.emb_model),
@@ -295,7 +426,98 @@ class UserConfigStore:
                 key_id = f"model:{field}:{uuid.uuid4().hex}"
                 pending_secrets[key_id] = deep_interp_env(model["api_key"])
                 model["api_key"] = {"keyring": key_id}
+        if request.models is not None:
+            self._prepare_tiers(
+                data, request.models, previous_main, pending_secrets
+            )
+        if request.roles is not None:
+            for role, tier in request.roles.items():
+                if role != "safety":
+                    check_role_name(role)
+                if not isinstance(tier, str) or not tier.strip():
+                    raise ValueError(f"Choose a tier for role '{role}'.")
+            _set_or_drop(data, "roles", dict(request.roles))
+        if request.delegates is not None:
+            _set_or_drop(data, "delegates", list(request.delegates))
         return data, pending_secrets
+
+    @staticmethod
+    def _prepare_tiers(
+        data: dict[str, Any],
+        edits: dict[str, TierEdit],
+        previous_main: dict[str, Any],
+        pending_secrets: dict[str, str],
+    ) -> None:
+        previous_tiers = data.get("models") or {}
+        main = data.get("llm_model") or {}
+        main_moved = (
+            previous_main.get("inference_provider"),
+            previous_main.get("base_url"),
+        ) != (main.get("inference_provider"), main.get("base_url"))
+        tiers: dict[str, Any] = {}
+        for name, edit in edits.items():
+            if name == STANDARD_TIER:
+                raise ValueError(
+                    f"'{STANDARD_TIER}' is the main model; choose another "
+                    "tier name."
+                )
+            if not TIER_NAME.fullmatch(name):
+                raise ValueError(
+                    f"Invalid tier name '{name}': use lowercase letters, "
+                    "digits, '-' and '_', starting with a letter."
+                )
+            model = edit.model.strip()
+            if not model:
+                raise ValueError(f"Enter a model name for tier '{name}'.")
+            tier: dict[str, Any] = {
+                **_check_options(edit.options),
+                "model": model,
+            }
+            if edit.endpoint == "provider":
+                provider = (edit.inference_provider or "").strip()
+                if not provider:
+                    raise ValueError(f"Choose a provider for tier '{name}'.")
+                tier["inference_provider"] = provider
+            elif edit.endpoint == "base_url":
+                url = _validate_url(edit.base_url)
+                if url is None:
+                    raise ValueError(f"Enter a base URL for tier '{name}'.")
+                tier["inference_provider"] = None
+                tier["base_url"] = url
+            elif edit.endpoint == "native":
+                tier["inference_provider"] = None
+                tier["base_url"] = None
+            previous = previous_tiers.get(name) or {}
+            owns_credentials = bool(
+                previous.get("api_key") or previous.get("api_key_env")
+            )
+            same_endpoint = (
+                _tier_endpoint(previous) == edit.endpoint
+                and previous.get("inference_provider")
+                == tier.get("inference_provider")
+                and previous.get("base_url") == tier.get("base_url")
+            )
+            if same_endpoint:
+                if (
+                    edit.endpoint == "inherit"
+                    and owns_credentials
+                    and main_moved
+                ):
+                    raise ValueError(
+                        f"Tier '{name}' has its own API key but follows the "
+                        "main model's endpoint, which you changed. Give the "
+                        "tier its own provider, or remove its key from the "
+                        "config file."
+                    )
+                for key in ("api_key", "api_key_env"):
+                    if key in previous:
+                        tier[key] = previous[key]
+            if isinstance(tier.get("api_key"), str):
+                key_id = f"model:tier-{name}:{uuid.uuid4().hex}"
+                pending_secrets[key_id] = deep_interp_env(tier["api_key"])
+                tier["api_key"] = {"keyring": key_id}
+            tiers[name] = tier
+        _set_or_drop(data, "models", tiers)
 
     def save_model_defaults(
         self,

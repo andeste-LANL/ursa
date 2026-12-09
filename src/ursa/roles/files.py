@@ -31,6 +31,8 @@ from pydantic import ValidationError
 from ursa.roles import AgentRoleConfig, check_role_name
 
 logger = logging.getLogger(__name__)
+# Each ignored file is reported once per version of it, not on every load.
+_reported: set[tuple[str, int]] = set()
 
 MAX_ROLE_FILE_BYTES = 64 * 1024
 _FRONTMATTER = re.compile(
@@ -221,7 +223,13 @@ def load_role_files(
             role_file = read_role_file(path, valid_tools=valid_tools)
         except ValueError as exc:
             problems[path] = str(exc)
-            logger.warning("Ignoring role file %s: %s", path, exc)
+            try:
+                version = (str(path), path.lstat().st_mtime_ns)
+            except OSError:
+                version = (str(path), 0)
+            if version not in _reported:
+                _reported.add(version)
+                logger.warning("Ignoring role file %s: %s", path, exc)
             continue
         found[role_file.name] = role_file
     return found, problems

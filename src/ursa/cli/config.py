@@ -770,7 +770,16 @@ class UrsaConfig(BaseModel):
                 check_role_name(name)
             except ValueError as exc:
                 raise ValueError(f"agent_roles.{name}: {exc}") from exc
-        known_roles = available_roles(self.agent_roles)
+        from ursa.roles.files import load_role_files
+
+        known_roles = [
+            *available_roles(self.agent_roles),
+            *(
+                name
+                for name in load_role_files()[0]
+                if name not in self.agent_roles
+            ),
+        ]
         if len(set(self.delegates)) != len(self.delegates):
             raise ValueError("delegates contains duplicates")
         for name in self.delegates:
@@ -1164,7 +1173,7 @@ def resolve_tiers(
     return tiers
 
 
-def _add_user_role_files(config: UrsaConfig) -> None:
+def add_user_role_files(config: UrsaConfig) -> None:
     """Fold the user's role files into ``config`` (the config wins by name).
 
     A role file adds a role to ``agent_roles``, makes it a delegate, and, if
@@ -1173,14 +1182,17 @@ def _add_user_role_files(config: UrsaConfig) -> None:
     from ursa.roles.files import load_role_files
 
     role_files, _ = load_role_files()
+    agent_roles = dict(config.agent_roles)
+    delegates = list(config.delegates)
+    tiers = dict(config.roles)
     for name, role_file in role_files.items():
-        if name in config.agent_roles:
+        if name in agent_roles:
             continue
-        config.agent_roles[name] = role_file.role
-        if name not in config.delegates:
-            config.delegates.append(name)
+        agent_roles[name] = role_file.role
+        if name not in delegates:
+            delegates.append(name)
         tier = role_file.tier
-        if tier is None or name in config.roles:
+        if tier is None or name in tiers:
             continue
         if tier != STANDARD_TIER and tier not in config.models:
             logger.warning(
@@ -1190,7 +1202,10 @@ def _add_user_role_files(config: UrsaConfig) -> None:
                 tier,
             )
             continue
-        config.roles[name] = tier
+        tiers[name] = tier
+    config.agent_roles = agent_roles
+    config.delegates = delegates
+    config.roles = tiers
 
 
 def resolve_ursa_config(config: UrsaConfig) -> UrsaConfig:
@@ -1221,7 +1236,7 @@ def resolve_ursa_config(config: UrsaConfig) -> UrsaConfig:
         enforce_group_base_url_policy(model.base_url, resolved.group)
         setattr(resolved, field_name, model)
 
-    _add_user_role_files(resolved)
+    add_user_role_files(resolved)
 
     # Fail at load time on a tier that cannot be built; the concrete configs
     # are derived again by whoever builds the models.

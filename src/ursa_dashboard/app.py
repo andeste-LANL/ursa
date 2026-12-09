@@ -178,6 +178,7 @@ from .user_config import (
     ConfigConflictError,
     UserConfigEdit,
     UserConfigStore,
+    effective_tiers_view,
     probe_model,
 )
 
@@ -568,6 +569,9 @@ def create_app(*, credential_store: CredentialStore | None = None) -> FastAPI:
                 config_resolver.explicit_layer
                 or config_resolver.environment_layer
             )
+            result["effective"] = effective_tiers_view(
+                *config_resolver.resolve(settings_store.load())
+            )
             return result
         except (ValueError, OSError) as exc:
             raise HTTPException(
@@ -585,10 +589,23 @@ def create_app(*, credential_store: CredentialStore | None = None) -> FastAPI:
         try:
 
             def validate(data):
-                return config_resolver.resolve(
+                resolved = config_resolver.resolve(
                     settings_store.load(),
                     user_override=(user_config_store.path, data),
                 )
+                # Resolution reports a tier that cannot be built instead of
+                # failing, so an edit that breaks tiers must be refused here.
+                # A config that was already broken may still be repaired.
+                error = resolved[0].tiers_error
+                if (
+                    error
+                    and error
+                    != config_resolver.resolve(settings_store.load())[
+                        0
+                    ].tiers_error
+                ):
+                    raise ValueError(error)
+                return resolved
 
             result = user_config_store.save(req, validate)
             config_resolver = DashboardConfigResolver(
@@ -599,6 +616,9 @@ def create_app(*, credential_store: CredentialStore | None = None) -> FastAPI:
             )[1]
             inference_providers = dict(provider_ursa_config.inference_providers)
             result["settings"] = _effective_settings().model_dump(mode="json")
+            result["effective"] = effective_tiers_view(
+                *config_resolver.resolve(settings_store.load())
+            )
             return result
         except ConfigConflictError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
