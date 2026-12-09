@@ -244,7 +244,7 @@ def _maybe_run_async(result):
     return result
 
 
-def _read_secrets_stdin(*, max_bytes: int = 65_536) -> dict[str, str | None]:
+def _read_secrets_stdin(*, max_bytes: int = 65_536) -> dict[str, Any]:
     payload = sys.stdin.buffer.read(max_bytes + 1)
     if len(payload) > max_bytes:
         raise ValueError("Worker secret payload is too large")
@@ -253,13 +253,22 @@ def _read_secrets_stdin(*, max_bytes: int = 65_536) -> dict[str, str | None]:
     value = json.loads(payload.decode("utf-8"))
     if not isinstance(value, dict):
         raise ValueError("Worker secret payload must be an object")
-    allowed = {"llm_api_key", "embedding_api_key"}
+    allowed = {"llm_api_key", "embedding_api_key", "tier_api_keys"}
     if set(value) - allowed:
         raise ValueError("Worker secret payload contains unknown fields")
-    return {
+    tier_keys = value.pop("tier_api_keys", None) or {}
+    if not isinstance(tier_keys, dict) or not all(
+        isinstance(key, str) and (item is None or isinstance(item, str))
+        for key, item in tier_keys.items()
+    ):
+        raise ValueError("Worker tier credentials are invalid")
+    secrets: dict[str, Any] = {
         key: (str(item) if item is not None else None)
         for key, item in value.items()
     }
+    if tier_keys:
+        secrets["tier_api_keys"] = tier_keys
+    return secrets
 
 
 def _redact_secrets(text: str, values: list[str]) -> str:
@@ -283,6 +292,7 @@ def main() -> int:
     ap.add_argument("--llm-json", required=True)
     ap.add_argument("--embedding-json", required=False)
     ap.add_argument("--mcp-json", required=False)
+    ap.add_argument("--tiers-json", required=False)
     ap.add_argument("--output-json", required=True)
     ap.add_argument("--secrets-stdin", action="store_true")
     args = ap.parse_args()
@@ -293,7 +303,11 @@ def main() -> int:
         secrets_payload = _read_secrets_stdin() if args.secrets_stdin else {}
         secret_values = [
             value
-            for value in secrets_payload.values()
+            for value in [
+                secrets_payload.get("llm_api_key"),
+                secrets_payload.get("embedding_api_key"),
+                *(secrets_payload.get("tier_api_keys") or {}).values(),
+            ]
             if isinstance(value, str) and value
         ]
         params = json.loads(Path(args.params_json).read_text(encoding="utf-8"))
@@ -318,9 +332,23 @@ def main() -> int:
             except Exception:
                 mcp_cfg = {}
 
+        tiers_cfg: dict[str, Any] = {}
+        if args.tiers_json:
+            try:
+                tiers_cfg = json.loads(
+                    Path(args.tiers_json).read_text(encoding="utf-8")
+                )
+            except Exception:
+                tiers_cfg = {}
+
         # Late import to keep worker startup cheap.
         from ursa_dashboard.registry import REGISTRY
         from ursa_dashboard.settings import LLMSettings
+        from ursa_dashboard.tier_support import (
+            ROLE_MODEL_AGENTS,
+            apply_tiers_to_agent_init,
+            build_tier_models,
+        )
 
         if args.agent_id not in REGISTRY:
             raise ValueError(f"Unknown agent_id: {args.agent_id}")
@@ -343,7 +371,6 @@ def main() -> int:
             embedding_cfg,
             api_key_override=secrets_payload.get("embedding_api_key"),
         )
-        secrets_payload = {}
         # Ensure consistent cross-session threading.
         agent_init = dict(agent_init)
         agent_init.setdefault(
@@ -357,6 +384,21 @@ def main() -> int:
                 agent_init.setdefault("rag_tool_embedding", embedding)
             if args.agent_id == "rag_agent":
                 agent_init.setdefault("embedding", embedding)
+
+        agent_init = apply_tiers_to_agent_init(
+            args.agent_id,
+            agent_init,
+            tiers_cfg,
+            build_tier_models(
+                tiers_cfg,
+                secrets_payload.get("tier_api_keys") or {},
+                _init_llm,
+                _UNSET,
+            )
+            if args.agent_id in ROLE_MODEL_AGENTS
+            else None,
+        )
+        secrets_payload = {}
 
         adapter = entry.build_adapter(llm, agent_init)
 

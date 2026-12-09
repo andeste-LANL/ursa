@@ -13,6 +13,7 @@ import yaml
 
 from ursa.util.http import inject_truststore_into_ssl
 
+from .tier_support import build_tier_models
 from .worker_main import _UNSET, _init_llm, _redact_secrets
 
 
@@ -60,22 +61,7 @@ def _result_text(result: Any) -> str:
 
 def _build_tiers(tiers: dict[str, Any], keys: dict[str, str | None]):
     """`TierModels` over the launch's tier settings, or ``None`` without any."""
-    from ursa.util.tiers import TierModels
-
-    models = tiers.get("models") or {}
-    if not models:
-        return None
-
-    def factory(name: str, settings: dict[str, Any]):
-        def build():
-            return _init_llm(settings, api_key_override=keys.get(name, _UNSET))
-
-        return build
-
-    return TierModels(
-        {name: factory(name, cfg) for name, cfg in models.items()},
-        tiers.get("roles") or {},
-    )
+    return build_tier_models(tiers, keys, _init_llm, _UNSET)
 
 
 async def _run(args: argparse.Namespace, secrets: dict[str, Any]) -> Any:

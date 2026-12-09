@@ -194,6 +194,8 @@ class GlobalSettings(BaseModel):
     # on every resolve, so they are never edited or persisted here.
     models: dict[str, LLMSettings] = Field(default_factory=dict)
     roles: dict[str, str] = Field(default_factory=dict)
+    delegates: list[str] = Field(default_factory=list)
+    agent_roles: dict[str, dict[str, Any]] = Field(default_factory=dict)
     tiers_error: str | None = None
     runner: RunnerSettings = Field(default_factory=RunnerSettings)
     mcp: MCPSettings = Field(default_factory=MCPSettings)
@@ -327,6 +329,11 @@ def _apply_ursa_models_to_dashboard_settings(
 
     apply_model(data["llm"], config.llm_model, embedding=False)
     data["models"], data["roles"] = {}, dict(config.roles)
+    data["delegates"] = list(config.delegates)
+    data["agent_roles"] = {
+        name: role.model_dump(mode="json")
+        for name, role in config.agent_roles.items()
+    }
     data["tiers_error"] = None
     try:
         for name, tier in resolve_tiers(config).items():

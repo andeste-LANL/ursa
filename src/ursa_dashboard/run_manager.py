@@ -32,6 +32,7 @@ from .storage import (
     utc_now,
     write_json,
 )
+from .tier_support import session_tier_keys
 from .ulid import new_ulid
 
 TERMINAL_STATUSES = {"succeeded", "failed", "cancelled"}
@@ -231,6 +232,7 @@ class RunManager:
         llm: dict[str, Any],
         runner: dict[str, Any],
         extra: dict[str, Any] | None = None,
+        tiers: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         assert_no_raw_api_key(llm, context="run.llm")
         if extra and isinstance(extra.get("embedding"), dict):
@@ -252,6 +254,7 @@ class RunManager:
             "params": params,
             "agent_init": agent_init,
             "llm": llm,
+            "tiers": tiers or {},
             "runner": runner,
             "run_dir": str(
                 paths.run_dir.relative_to(self.dashboard_root)
@@ -311,10 +314,16 @@ class RunManager:
         llm: dict[str, Any],
         embedding: dict[str, Any],
         session_id: str | None = None,
+        agent_id: str | None = None,
+        tiers: dict[str, Any] | None = None,
     ) -> None:
         """Fail before run creation when required credentials are unavailable."""
         self._resolve_credentials(
-            llm=llm, embedding=embedding, session_id=session_id
+            llm=llm,
+            embedding=embedding,
+            session_id=session_id,
+            agent_id=agent_id,
+            tiers=tiers,
         )
 
     async def get_run(self, run_id: str) -> dict[str, Any]:
@@ -401,7 +410,9 @@ class RunManager:
         llm: dict[str, Any],
         embedding: dict[str, Any],
         session_id: str | None = None,
-    ) -> dict[str, str | None]:
+        agent_id: str | None = None,
+        tiers: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
         def scoped_credential_id(
             config: dict[str, Any], kind: CredentialKind
         ) -> str | None:
@@ -441,10 +452,20 @@ class RunManager:
                 stored_credential_id=embedding_credential_id,
                 llm_stored_credential_id=llm_credential_id,
             )
-        return {
+        secrets: dict[str, Any] = {
             "llm_api_key": llm_key,
             "embedding_api_key": embedding_key,
         }
+        if agent_id and tiers:
+            tier_keys = session_tier_keys(
+                agent_id,
+                tiers,
+                group=self.dashboard_group,
+                store=self.credential_store,
+            )
+            if tier_keys:
+                secrets["tier_api_keys"] = tier_keys
+        return secrets
 
     @staticmethod
     def _worker_environment(
@@ -628,6 +649,8 @@ class RunManager:
                 llm=rec.get("llm") or {},
                 embedding=rec.get("embedding") or {},
                 session_id=rec.get("session_id"),
+                agent_id=agent_id,
+                tiers=rec.get("tiers") or {},
             )
         except (CredentialConfigurationError, RuntimeError) as e:
             await self._fail_before_spawn(run_id, error=e)
@@ -639,6 +662,7 @@ class RunManager:
         llm_json = paths.run_dir / "llm.json"
         embedding_json = paths.run_dir / "embedding.json"
         mcp_json = paths.run_dir / "mcp.json"
+        tiers_json = paths.run_dir / "tiers.json"
         output_json = paths.run_dir / "output.json"
         params_json.write_text(
             json.dumps(rec.get("params") or {}, indent=2), encoding="utf-8"
@@ -654,6 +678,9 @@ class RunManager:
         )
         mcp_json.write_text(
             json.dumps(rec.get("mcp") or {}, indent=2), encoding="utf-8"
+        )
+        tiers_json.write_text(
+            json.dumps(rec.get("tiers") or {}, indent=2), encoding="utf-8"
         )
 
         timeout = None
@@ -699,6 +726,8 @@ class RunManager:
             str(embedding_json),
             "--mcp-json",
             str(mcp_json),
+            "--tiers-json",
+            str(tiers_json),
             "--output-json",
             str(output_json),
             "--secrets-stdin",

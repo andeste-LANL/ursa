@@ -13,7 +13,6 @@ from typing import Any, Literal, Mapping
 
 import yaml
 
-from ursa.cli.config import STANDARD_TIER
 from ursa.environments.config import (
     AgentEloConfig,
     AgentSymposiumConfig,
@@ -43,6 +42,7 @@ from .credentials import (
     assert_no_raw_api_key,
     resolve_api_key,
 )
+from .tier_support import resolve_tier_keys, used_tier_names
 
 EnvironmentType = Literal[
     "agent_team",
@@ -374,36 +374,12 @@ class EnvironmentRunManager:
         tiers: Mapping[str, Any] | None,
     ) -> dict[str, str | None]:
         """Keys for the model tiers this run uses (roles and member models)."""
-        tiers = tiers or {}
-        models = tiers.get("models") or {}
-        roles = tiers.get("roles") or {}
-        used = {
-            name for name in roles.values() if name != STANDARD_TIER
-        } | _member_tier_names(config_mapping)
-        used.discard(STANDARD_TIER)
-        if tiers.get("error") and used:
-            raise CredentialConfigurationError(
-                f"Model tiers are misconfigured: {tiers['error']}"
-            )
-        keys: dict[str, str | None] = {}
-        for name in sorted(used):
-            if name not in models:
-                known = ", ".join([STANDARD_TIER, *models])
-                raise CredentialConfigurationError(
-                    f"Unknown model tier '{name}'. Known tiers: {known}"
-                )
-            try:
-                keys[name] = resolve_api_key(
-                    models[name],
-                    group=self.group,
-                    kind="llm",
-                    store=self.credential_store,
-                )
-            except CredentialConfigurationError as exc:
-                raise CredentialConfigurationError(
-                    f"Model tier '{name}': {exc}"
-                ) from exc
-        return keys
+        return resolve_tier_keys(
+            tiers,
+            used=used_tier_names(tiers, _member_tier_names(config_mapping)),
+            group=self.group,
+            store=self.credential_store,
+        )
 
     def _resolve_credentials(
         self,

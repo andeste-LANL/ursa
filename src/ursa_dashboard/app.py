@@ -174,6 +174,7 @@ from .settings import (
     ToolSettings,
     merge_global_settings_patch,
 )
+from .tier_support import tier_snapshot
 from .user_config import (
     ConfigConflictError,
     UserConfigEdit,
@@ -1541,6 +1542,8 @@ def create_app(*, credential_store: CredentialStore | None = None) -> FastAPI:
             replace_keys=("rag_tools",),
         )
 
+        tiers = tier_snapshot(s)
+
         # Demo agents should work without external credentials.
         if agent_id.startswith("demo_") and "disabled" not in llm:
             llm["disabled"] = True
@@ -1553,6 +1556,8 @@ def create_app(*, credential_store: CredentialStore | None = None) -> FastAPI:
                 llm=llm,
                 embedding=embedding,
                 session_id=session_id,
+                agent_id=agent_id,
+                tiers=tiers,
             )
         except (CredentialConfigurationError, CredentialStoreError) as e:
             raise HTTPException(status_code=400, detail=str(e)) from e
@@ -1584,6 +1589,7 @@ def create_app(*, credential_store: CredentialStore | None = None) -> FastAPI:
             params=params,
             agent_init=agent_init,
             llm=llm,
+            tiers=tiers,
             runner=runner,
             extra={
                 "session_id": session_id,
@@ -1698,6 +1704,7 @@ def create_app(*, credential_store: CredentialStore | None = None) -> FastAPI:
         runner = _deep_merge_dicts(s.get("runner") or {}, req.runner or {})
         embedding = s.get("embedding") or {}
         mcp = s.get("mcp") or {}
+        tiers = tier_snapshot(s)
 
         # Demo agents should work without external credentials.
         if req.agent_id.startswith("demo_") and "disabled" not in llm:
@@ -1705,7 +1712,11 @@ def create_app(*, credential_store: CredentialStore | None = None) -> FastAPI:
 
         try:
             await asyncio.to_thread(
-                rm.validate_credentials, llm=llm, embedding=embedding
+                rm.validate_credentials,
+                llm=llm,
+                embedding=embedding,
+                agent_id=req.agent_id,
+                tiers=tiers,
             )
         except (CredentialConfigurationError, CredentialStoreError) as e:
             raise HTTPException(status_code=400, detail=str(e)) from e
@@ -1719,6 +1730,7 @@ def create_app(*, credential_store: CredentialStore | None = None) -> FastAPI:
             params=req.params,
             agent_init=agent_init,
             llm=llm,
+            tiers=tiers,
             runner=runner,
             extra={"embedding": embedding, "mcp": mcp},
         )
@@ -6817,11 +6829,7 @@ textarea.input { width: 100%; box-sizing: border-box; resize: vertical; }
             settings = _effective_settings().model_dump(mode="json")
             llm = settings.get("llm") or {}
             runner = settings.get("runner") or {}
-            tiers = {
-                "models": settings.get("models") or {},
-                "roles": settings.get("roles") or {},
-                "error": settings.get("tiers_error"),
-            }
+            tiers = tier_snapshot(settings)
             await asyncio.to_thread(
                 environment_rm.validate_credentials,
                 llm=llm,
